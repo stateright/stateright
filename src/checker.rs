@@ -3,6 +3,7 @@
 mod bfs;
 mod dfs;
 mod explorer;
+mod liveness;
 mod on_demand;
 mod path;
 mod representative;
@@ -557,15 +558,18 @@ pub trait Checker<M: Model> {
                             self.model().actions(states.last().unwrap(), &mut actions);
                             actions.is_empty()
                         };
-                        if !is_liveness_satisfied && is_path_terminal {
+                        let is_path_cyclic =
+                            states[..states.len() - 1].contains(&states[states.len() - 1]);
+                        if !is_liveness_satisfied && (is_path_terminal || is_path_cyclic) {
                             return;
                         }
                         if is_liveness_satisfied {
                             additional_info
                                 .push("incorrect counterexample satisfies eventually property");
                         }
-                        if !is_path_terminal {
-                            additional_info.push("incorrect counterexample is nonterminal");
+                        if !is_path_terminal && !is_path_cyclic {
+                            additional_info
+                                .push("incorrect counterexample is nonterminal and acyclic");
                         }
                     }
                     Expectation::Sometimes => {
@@ -602,7 +606,7 @@ type EventuallyBits = id_set::IdSet;
 #[cfg(test)]
 mod test_eventually_property_checker {
     use crate::test_util::dgraph::DGraph;
-    use crate::{Checker, Property};
+    use crate::{Checker, Model, Property};
 
     fn eventually_odd() -> Property<DGraph> {
         Property::eventually("odd", |_, s| s % 2 == 1)
@@ -668,29 +672,85 @@ mod test_eventually_property_checker {
                 .discovery("odd")
                 .unwrap()
                 .into_states(),
-            vec![2, 4, 8]
+            vec![2, 4, 6]
         );
     }
 
     #[test]
-    fn fixme_can_miss_counterexample_when_revisiting_a_state() {
-        // i.e. incorrectly verify
-        assert_eq!(
-            DGraph::with_property(eventually_odd())
-                .with_path(vec![0, 2, 4, 2]) // cycle
-                .check()
-                .discovery("odd"),
-            None
-        ); // FIXME: `unwrap().into_states()` should be [0, 2, 4, 2]
+    fn can_discover_counterexample_when_revisiting_a_state() {
+        let cycle = || DGraph::with_property(eventually_odd()).with_path(vec![0, 2, 4, 2]);
+        let bfs = cycle().checker().spawn_bfs().join();
+        let dfs = cycle().checker().spawn_dfs().join();
+        for path in [bfs.discovery("odd"), dfs.discovery("odd")] {
+            assert_eq!(path.unwrap().into_states(), vec![0, 2, 4, 2]);
+        }
+        bfs.assert_discovery("odd", vec![2, 4, 2]);
+        // Revisiting 4 on a path where no state is odd, after first visiting it from 1.
         assert_eq!(
             DGraph::with_property(eventually_odd())
                 .with_path(vec![0, 2, 4])
-                .with_path(vec![1, 4, 6]) // revisiting 4
+                .with_path(vec![1, 4, 6])
                 .check()
-                .discovery("odd"),
-            None
-        ); // FIXME: `unwrap().into_states()` should be [0, 2, 4, 6]
+                .discovery("odd")
+                .unwrap()
+                .into_states(),
+            vec![0, 2, 4, 6]
+        );
     }
+
+    #[test]
+    fn can_validate_cycles_that_satisfy_the_property() {
+        DGraph::with_property(eventually_odd())
+            .with_path(vec![0, 2, 3, 2])
+            .with_path(vec![4, 5, 4])
+            .check()
+            .assert_properties();
+    }
+    #[test]
+    fn agrees_with_a_fixpoint_on_random_graphs() {
+        let mut seed = 7u64;
+        let mut random = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..2_000 {
+            let mut graph = DGraph::with_property(eventually_odd());
+            let (mut inits, mut edges) = (Vec::new(), Vec::new());
+            for _ in 0..1 + random(3) {
+                let path: Vec<u8> = (0..1 + random(6)).map(|_| random(7) as u8).collect();
+                inits.push(path[0]);
+                edges.extend(path.windows(2).map(|w| (w[0], w[1])));
+                graph = graph.with_path(path);
+            }
+            let successors = |s: u8| edges.iter().filter(move |e| e.0 == s).map(|e| e.1);
+            // The states from which every path reaches an odd state.
+            let mut reaches: Vec<bool> = (0..7).map(|s| s % 2 == 1).collect();
+            for _ in 0..7 {
+                for s in 0..7 {
+                    reaches[s as usize] |= successors(s).next().is_some()
+                        && successors(s).all(|t| reaches[t as usize]);
+                }
+            }
+            let discovery = graph.check().discovery("odd");
+            assert_eq!(
+                discovery.is_some(),
+                inits.iter().any(|&s| !reaches[s as usize]),
+                "inits={inits:?} edges={edges:?}"
+            );
+            if let Some(path) = discovery {
+                let states = path.into_states();
+                let last = *states.last().unwrap();
+                assert!(states.windows(2).all(|w| edges.contains(&(w[0], w[1]))));
+                assert!(states.iter().all(|s| s % 2 == 0));
+                assert!(
+                    successors(last).next().is_none() || states[..states.len() - 1].contains(&last)
+                );
+            }
+        }
+    }
+
     #[test]
     fn cannot_overwrite_discovery_when_having_other_properties() {
         assert_eq!(
