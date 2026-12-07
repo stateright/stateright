@@ -14,7 +14,7 @@ mod visitor;
 
 use crate::has_discoveries::HasDiscoveries;
 use crate::report::{ReportData, ReportDiscovery, Reporter};
-use crate::{Expectation, Fingerprint, Model};
+use crate::{Expectation, Fingerprint, Model, Property};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
@@ -550,27 +550,13 @@ pub trait Checker<M: Model> {
                         }
                     }
                     Expectation::Eventually => {
-                        let states = path.into_states();
-                        let is_liveness_satisfied =
-                            states.iter().any(|s| (property.condition)(self.model(), s));
-                        let is_path_terminal = {
-                            let mut actions = Vec::new();
-                            self.model().actions(states.last().unwrap(), &mut actions);
-                            actions.is_empty()
-                        };
-                        let is_path_cyclic =
-                            states[..states.len() - 1].contains(&states[states.len() - 1]);
-                        if !is_liveness_satisfied && (is_path_terminal || is_path_cyclic) {
+                        if falsifies(self.model(), &property, &path.into_vec()) {
                             return;
                         }
-                        if is_liveness_satisfied {
-                            additional_info
-                                .push("incorrect counterexample satisfies eventually property");
-                        }
-                        if !is_path_terminal && !is_path_cyclic {
-                            additional_info
-                                .push("incorrect counterexample is nonterminal and acyclic");
-                        }
+                        additional_info.push(
+                            "incorrect counterexample satisfies eventually property, \
+                             or neither ends nor ends in a fair cycle",
+                        );
                     }
                     Expectation::Sometimes => {
                         if (property.condition)(self.model(), path.last_state()) {
@@ -607,10 +593,44 @@ type EventuallyBits = id_set::IdSet;
 // action returns to.
 type Discovery = (Vec<usize>, Option<usize>);
 
+/// Whether a path from an init state falsifies an `eventually` property: its condition never holds
+/// on the path, which ends in a state with no successors or in a cycle that, for each class of
+/// [`Model::fairness`], takes one of its actions or passes a state where none is enabled.
+fn falsifies<M: Model>(
+    model: &M,
+    property: &Property<M>,
+    path: &[(M::State, Option<M::Action>)],
+) -> bool
+where
+    M::State: PartialEq,
+{
+    let fairness = model.fairness();
+    let next = |s: &M::State| -> Vec<M::Action> {
+        let steps = model.next_steps(s).into_iter();
+        steps
+            .filter(|(_, t)| model.within_boundary(t))
+            .map(|(a, _)| a)
+            .collect()
+    };
+    let (last, rest) = path.split_last().unwrap();
+    let ends = next(&last.0).is_empty();
+    let loops = (0..rest.len()).any(|j| {
+        rest[j].0 == last.0
+            && fairness.iter().all(|f| {
+                path[j..].iter().any(|(s, a)| {
+                    a.as_ref().is_some_and(|a| (f.0)(model, a))
+                        || !next(s).iter().any(|a| (f.0)(model, a))
+                })
+            })
+    });
+    (ends || loops) && path.iter().all(|(s, _)| !(property.condition)(model, s))
+}
+
 #[cfg(test)]
 mod test_eventually_property_checker {
+    use super::falsifies;
     use crate::test_util::dgraph::DGraph;
-    use crate::{Checker, Model, Property};
+    use crate::{Checker, Model, Path, Property};
 
     fn eventually_odd() -> Property<DGraph> {
         Property::eventually("odd", |_, s| s % 2 == 1)
@@ -713,7 +733,57 @@ mod test_eventually_property_checker {
             .assert_properties();
     }
     #[test]
-    fn agrees_with_a_fixpoint_on_random_graphs() {
+    fn can_discover_counterexample_only_on_fair_cycles() {
+        // 0 and 2 cycle, and both can move to 1.
+        let graph = || {
+            DGraph::with_property(eventually_odd())
+                .with_path(vec![0, 2, 0, 1])
+                .with_path(vec![2, 1])
+        };
+        let path = graph().check().discovery("odd").unwrap();
+        assert_eq!(
+            (path.loop_start(), path.into_states()),
+            (Some(0), vec![0, 2, 0])
+        );
+        // A fair move to 1 is never taken although it stays enabled.
+        graph()
+            .with_fairness(|_, a| *a == 1)
+            .check()
+            .assert_properties();
+        // A fair move to an even state is taken.
+        let path = graph()
+            .with_fairness(|_, a| a % 2 == 0)
+            .check()
+            .discovery("odd")
+            .unwrap();
+        assert_eq!(path.into_states(), vec![0, 2, 0]);
+        // Passing 4 disables the fair move to 1.
+        let path = DGraph::with_property(eventually_odd())
+            .with_path(vec![0, 2, 4, 0, 1])
+            .with_path(vec![2, 1])
+            .with_fairness(|_, a| *a == 1)
+            .check()
+            .discovery("odd")
+            .unwrap();
+        assert_eq!(
+            (path.loop_start(), path.into_states()),
+            (Some(0), vec![0, 2, 4, 0])
+        );
+    }
+
+    #[test]
+    fn can_validate_counterexamples_against_fairness() {
+        let graph = DGraph::with_property(eventually_odd())
+            .with_path(vec![0, 2, 0, 1])
+            .with_path(vec![2, 1]);
+        let path = Path::from_actions(&graph, 0, &[2, 0]).unwrap().into_vec();
+        assert!(falsifies(&graph, &eventually_odd(), &path));
+        let fair = graph.with_fairness(|_, a| *a == 1);
+        assert!(!falsifies(&fair, &eventually_odd(), &path));
+    }
+
+    #[test]
+    fn agrees_with_an_oracle_on_random_graphs() {
         let mut seed = 7u64;
         let mut random = |n: u64| {
             seed = seed
@@ -721,40 +791,77 @@ mod test_eventually_property_checker {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) % n
         };
-        for _ in 0..2_000 {
+        let classes: [fn(&DGraph, &u8) -> bool; 3] =
+            [|_, a| a % 3 == 0, |_, a| *a < 3, |_, a| *a == 5];
+        for _ in 0..3_000 {
             let mut graph = DGraph::with_property(eventually_odd());
-            let (mut inits, mut edges) = (Vec::new(), Vec::new());
+            let (mut inits, mut edges, mut fair) = (Vec::new(), Vec::new(), Vec::new());
             for _ in 0..1 + random(3) {
                 let path: Vec<u8> = (0..1 + random(6)).map(|_| random(7) as u8).collect();
                 inits.push(path[0]);
                 edges.extend(path.windows(2).map(|w| (w[0], w[1])));
                 graph = graph.with_path(path);
             }
-            let successors = |s: u8| edges.iter().filter(move |e| e.0 == s).map(|e| e.1);
-            // The states from which every path reaches an odd state.
-            let mut reaches: Vec<bool> = (0..7).map(|s| s % 2 == 1).collect();
-            for _ in 0..7 {
-                for s in 0..7 {
-                    reaches[s as usize] |= successors(s).next().is_some()
-                        && successors(s).all(|t| reaches[t as usize]);
+            for class in classes {
+                if random(3) == 0 {
+                    fair.push(class);
+                    graph = graph.with_fairness(class);
                 }
             }
-            let discovery = graph.check().discovery("odd");
+            let successors = |s: usize| {
+                edges
+                    .iter()
+                    .filter(move |e| e.0 as usize == s)
+                    .map(|e| e.1 as usize)
+            };
+            // The states reachable from an even init state through even states, and which of
+            // them follow each other there.
+            let mut region: Vec<bool> = (0..7)
+                .map(|s| s % 2 == 0 && inits.contains(&(s as u8)))
+                .collect();
+            let mut reach = [[false; 7]; 7];
+            for _ in 0..7 {
+                for &(a, b) in &edges {
+                    region[b as usize] |= region[a as usize] && b % 2 == 0;
+                }
+            }
+            for &(a, b) in &edges {
+                reach[a as usize][b as usize] = region[a as usize] && region[b as usize];
+            }
+            for k in 0..7 {
+                for i in 0..7 {
+                    for j in 0..7 {
+                        reach[i][j] |= reach[i][k] && reach[k][j];
+                    }
+                }
+            }
+            // A strongly connected component is fair if each class is taken in it or is disabled
+            // in one of its states.
+            let fair_cycle = |u: usize| {
+                let member = |m: usize| reach[u][m] && reach[m][u];
+                reach[u][u]
+                    && fair.iter().all(|f| {
+                        (0..7).filter(|&m| member(m)).any(|m| {
+                            !successors(m).any(|t| f(&graph, &(t as u8)))
+                                || successors(m).any(|t| member(t) && f(&graph, &(t as u8)))
+                        })
+                    })
+            };
+            let falsified =
+                (0..7).any(|s| region[s] && (successors(s).next().is_none() || fair_cycle(s)));
+            let checker = graph.clone().check();
+            let discovery = checker.discovery("odd");
             assert_eq!(
                 discovery.is_some(),
-                inits.iter().any(|&s| !reaches[s as usize]),
-                "inits={inits:?} edges={edges:?}"
+                falsified,
+                "inits={inits:?} edges={edges:?} fair={}",
+                fair.len()
             );
             if let Some(path) = discovery {
-                let loop_start = path.loop_start();
-                let states = path.into_states();
-                let last = *states.last().unwrap();
-                assert!(states.windows(2).all(|w| edges.contains(&(w[0], w[1]))));
-                assert!(states.iter().all(|s| s % 2 == 0));
-                match loop_start {
-                    Some(i) => assert_eq!(states[i], last),
-                    None => assert!(successors(last).next().is_none()),
+                if let Some(i) = path.loop_start() {
+                    assert_eq!(path.clone().into_states()[i], *path.last_state());
                 }
+                checker.assert_discovery("odd", path.into_actions());
             }
         }
     }
