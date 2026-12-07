@@ -267,7 +267,7 @@ where
                         }
                     }
                     Property {
-                        expectation: Expectation::Eventually,
+                        expectation: Expectation::Eventually | Expectation::Reachable,
                         ..
                     } => {
                         // Checked by the liveness thread, so this only keeps counting states.

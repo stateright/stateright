@@ -326,6 +326,23 @@ impl<M: Model> Property<M> {
         }
     }
 
+    /// Something that stays possible: from every reachable state some path leads to a state
+    /// satisfying `condition`, i.e. CTL's `AG EF condition`, such as a system that can always be
+    /// reset. The model checker will try to discover a path to a state from which no path does.
+    /// The BFS and DFS checkers check these on an additional thread, while the other checkers
+    /// do not.
+    pub fn always_reachable(
+        name: &'static str,
+        condition: fn(&M, &M::State) -> bool,
+    ) -> Property<M> {
+        Property {
+            expectation: Expectation::Reachable,
+            name,
+            condition,
+            trigger: None,
+        }
+    }
+
     /// Something that should be possible in the model. The model checker will try to discover an
     /// example.
     pub fn sometimes(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
@@ -370,6 +387,8 @@ pub enum Expectation {
     Eventually,
     /// The property is true for at least one reachable state.
     Sometimes,
+    /// The property can become true again from every reachable state.
+    Reachable,
 }
 
 impl Expectation {
@@ -378,6 +397,7 @@ impl Expectation {
             Expectation::Always => true,
             Expectation::Eventually => true,
             Expectation::Sometimes => false,
+            Expectation::Reachable => true,
         }
     }
 }

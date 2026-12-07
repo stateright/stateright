@@ -42,23 +42,120 @@ where
                         .matches(&discoveries.iter().map(|r| *r.key()).collect(), &properties)
             };
             for property in &properties {
-                if property.expectation != Expectation::Eventually {
-                    continue;
-                }
-                if let Some(discovery) = counterexample(
-                    &*model,
-                    property.trigger,
-                    property.condition,
-                    &fairness,
-                    target_max_depth,
-                    &stop,
-                ) {
+                let discovery = match property.expectation {
+                    Expectation::Eventually => counterexample(
+                        &*model,
+                        property.trigger,
+                        property.condition,
+                        &fairness,
+                        target_max_depth,
+                        &stop,
+                    ),
+                    Expectation::Reachable => {
+                        trap(&*model, property.condition, target_max_depth, &stop)
+                    }
+                    _ => continue,
+                };
+                if let Some(discovery) = discovery {
                     discoveries.insert(property.name, discovery);
                 }
             }
         })
         .expect("Failed to spawn a thread");
     (handle, done)
+}
+
+/// Finds the action indices of a shortest path to a state from which no path reaches one satisfying
+/// `condition`, searching breadth first, then back from the states that satisfy it. A state the
+/// search stops at, past `target_max_depth`, counts as reaching it.
+fn trap<M>(
+    model: &M,
+    condition: fn(&M, &M::State) -> bool,
+    target_max_depth: Option<NonZeroUsize>,
+    stop: &dyn Fn(usize) -> bool,
+) -> Option<Discovery>
+where
+    M: Model,
+    M::State: Hash,
+{
+    let mut ids: HashMap<Fingerprint, usize> = HashMap::new();
+    let mut nodes: Vec<Visit> = Vec::new();
+    let mut pending = VecDeque::new();
+    let mut actions = Vec::new();
+    let add = |nodes: &mut Vec<Visit>,
+               pending: &mut VecDeque<(M::State, usize, usize)>,
+               state: M::State,
+               parent: Option<usize>,
+               index: usize,
+               depth: usize| {
+        let id = nodes.len();
+        nodes.push(Visit {
+            parent: parent.unwrap_or(id),
+            index,
+            previous: Vec::new(),
+            reaches: condition(model, &state),
+        });
+        pending.push_back((state, id, depth));
+        id
+    };
+    for (i, state) in model.init_states().into_iter().enumerate() {
+        if model.within_boundary(&state) {
+            if let Entry::Vacant(entry) = ids.entry(fingerprint(&state)) {
+                entry.insert(add(&mut nodes, &mut pending, state, None, i, 1));
+            }
+        }
+    }
+    while let Some((state, id, depth)) = pending.pop_front() {
+        if id % 1024 == 0 && stop(id) {
+            return None;
+        }
+        if target_max_depth.is_some_and(|d| depth >= d.get()) {
+            nodes[id].reaches = true;
+            continue;
+        }
+        model.actions(&state, &mut actions);
+        for (a, action) in actions.drain(..).enumerate() {
+            if let Some(t) = model.next_state(&state, action) {
+                if model.within_boundary(&t) {
+                    let next = match ids.entry(fingerprint(&t)) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            *entry.insert(add(&mut nodes, &mut pending, t, Some(id), a, depth + 1))
+                        }
+                    };
+                    nodes[next].previous.push(id);
+                }
+            }
+        }
+    }
+    let mut back: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].reaches).collect();
+    while let Some(i) = back.pop() {
+        for k in 0..nodes[i].previous.len() {
+            let p = nodes[i].previous[k];
+            if !nodes[p].reaches {
+                nodes[p].reaches = true;
+                back.push(p);
+            }
+        }
+    }
+    let mut i = nodes.iter().position(|n| !n.reaches)?;
+    let mut path = vec![nodes[i].index];
+    while nodes[i].parent != i {
+        i = nodes[i].parent;
+        path.push(nodes[i].index);
+    }
+    path.reverse();
+    Some((path, None))
+}
+
+/// A state the reachability search visited.
+struct Visit {
+    /// The state it was first reached from, or itself for an init state
+    parent: usize,
+    /// The action index from its parent, or its init state index
+    index: usize,
+    previous: Vec<usize>,
+    reaches: bool,
 }
 
 /// Marks liveness checking done even if the model panics, so the checker does not wait forever.

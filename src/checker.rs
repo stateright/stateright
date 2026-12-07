@@ -468,7 +468,7 @@ pub trait Checker<M: Model> {
         let properties = self.model().properties();
         let property = properties.iter().find(|p| p.name == name).unwrap();
         match property.expectation {
-            Expectation::Always | Expectation::Eventually => {
+            Expectation::Always | Expectation::Eventually | Expectation::Reachable => {
                 DiscoveryClassification::Counterexample
             }
             Expectation::Sometimes => DiscoveryClassification::Example,
@@ -486,6 +486,7 @@ pub trait Checker<M: Model> {
             match p.expectation {
                 Expectation::Always => self.assert_no_discovery(p.name),
                 Expectation::Eventually => self.assert_no_discovery(p.name),
+                Expectation::Reachable => self.assert_no_discovery(p.name),
                 Expectation::Sometimes => {
                     self.assert_any_discovery(p.name);
                 }
@@ -534,7 +535,7 @@ pub trait Checker<M: Model> {
     /// name.
     fn assert_discovery(&self, name: &'static str, actions: Vec<M::Action>)
     where
-        M::State: Debug + PartialEq + Clone,
+        M::State: Debug + Hash + PartialEq + Clone,
         M::Action: Debug + PartialEq + Clone,
     {
         let mut additional_info: Vec<&'static str> = Vec::new();
@@ -562,6 +563,12 @@ pub trait Checker<M: Model> {
                         if (property.condition)(self.model(), path.last_state()) {
                             return;
                         }
+                    }
+                    Expectation::Reachable => {
+                        if !reaches(self.model(), path.last_state(), property.condition) {
+                            return;
+                        }
+                        additional_info.push("a path from its last state satisfies the property");
                     }
                 }
             }
@@ -592,6 +599,25 @@ type EventuallyBits = id_set::IdSet;
 // A discovery's action indices, and for a path ending in a cycle, the index of the state its last
 // action returns to.
 type Discovery = (Vec<usize>, Option<usize>);
+
+/// Whether some path from `state` reaches a state satisfying `condition`.
+fn reaches<M: Model>(model: &M, state: &M::State, condition: fn(&M, &M::State) -> bool) -> bool
+where
+    M::State: Hash + Clone,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![state.clone()];
+    while let Some(s) = pending.pop() {
+        if condition(model, &s) {
+            return true;
+        }
+        if seen.insert(crate::fingerprint(&s)) {
+            let next = model.next_states(&s).into_iter();
+            pending.extend(next.filter(|t| model.within_boundary(t)));
+        }
+    }
+    false
+}
 
 /// Whether a path from an init state falsifies an `eventually` property: its condition never holds
 /// after the init state, or after a state satisfying its trigger, on a path that ends in a state
@@ -979,6 +1005,94 @@ mod test_first_discovery {
             dfs.discovery("below 2").unwrap().into_states(),
             vec![0, 1, 2]
         );
+    }
+}
+
+#[cfg(test)]
+mod test_reachable_property_checker {
+    use crate::test_util::dgraph::DGraph;
+    use crate::{Checker, Model, Property};
+
+    fn zero_reachable() -> Property<DGraph> {
+        Property::always_reachable("zero", |_, s| *s == 0)
+    }
+
+    #[test]
+    fn can_validate() {
+        DGraph::with_property(zero_reachable())
+            .with_path(vec![0, 1, 2, 0])
+            .with_path(vec![0, 3, 0])
+            .check()
+            .assert_properties();
+    }
+
+    #[test]
+    fn can_discover_a_dead_end_or_a_cycle_that_never_returns() {
+        let checker = DGraph::with_property(zero_reachable())
+            .with_path(vec![0, 1, 0])
+            .with_path(vec![0, 2])
+            .check();
+        assert_eq!(checker.discovery("zero").unwrap().into_states(), vec![0, 2]);
+        checker.assert_discovery("zero", vec![2]);
+        let checker = DGraph::with_property(zero_reachable())
+            .with_path(vec![0, 1, 2, 1])
+            .check();
+        assert_eq!(checker.discovery("zero").unwrap().into_states(), vec![0, 1]);
+    }
+
+    #[test]
+    fn treats_states_past_the_target_depth_as_reaching_it() {
+        DGraph::with_property(zero_reachable())
+            .with_path(vec![0, 1, 2, 3, 0])
+            .checker()
+            .target_max_depth(3)
+            .spawn_bfs()
+            .join()
+            .assert_no_discovery("zero");
+    }
+
+    #[test]
+    fn agrees_with_a_transitive_closure_on_random_graphs() {
+        let mut seed = 11u64;
+        let mut random = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..2_000 {
+            let mut graph = DGraph::with_property(zero_reachable());
+            let (mut inits, mut edges) = (Vec::new(), Vec::new());
+            for _ in 0..1 + random(3) {
+                let path: Vec<u8> = (0..1 + random(6)).map(|_| random(5) as u8).collect();
+                inits.push(path[0] as usize);
+                edges.extend(path.windows(2).map(|w| (w[0] as usize, w[1] as usize)));
+                graph = graph.with_path(path);
+            }
+            let mut reach: Vec<Vec<bool>> =
+                (0..5).map(|s| (0..5).map(|t| s == t).collect()).collect();
+            for &(a, b) in &edges {
+                reach[a][b] = true;
+            }
+            for k in 0..5 {
+                for i in 0..5 {
+                    for j in 0..5 {
+                        reach[i][j] |= reach[i][k] && reach[k][j];
+                    }
+                }
+            }
+            let trapped = (0..5).any(|s| inits.iter().any(|&i| reach[i][s]) && !reach[s][0]);
+            let checker = graph.check();
+            let discovery = checker.discovery("zero");
+            assert_eq!(
+                discovery.is_some(),
+                trapped,
+                "inits={inits:?} edges={edges:?}"
+            );
+            if let Some(path) = discovery {
+                checker.assert_discovery("zero", path.into_actions());
+            }
+        }
     }
 }
 
