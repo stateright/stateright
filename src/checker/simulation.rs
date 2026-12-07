@@ -408,7 +408,7 @@ where
             }
         }
         // check the eventually properties, on a run that ends in a cycle only if it is fair
-        let path = loop_start.map(|_| {
+        let path = loop_start.filter(|_| !ebits.is_empty()).map(|_| {
             Path::from_action_indices(model, VecDeque::from(action_path.clone())).into_vec()
         });
         for (i, property) in properties.iter().enumerate() {
