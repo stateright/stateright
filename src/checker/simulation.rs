@@ -253,6 +253,7 @@ where
             for (i, p) in model.properties().iter().enumerate() {
                 if let Property {
                     expectation: Expectation::Eventually,
+                    trigger: None,
                     ..
                 } = p
                 {
@@ -352,6 +353,7 @@ where
                     Property {
                         expectation: Expectation::Eventually,
                         condition: eventually,
+                        trigger,
                         ..
                     } => {
                         // The checker early exits after finding discoveries for every property,
@@ -360,6 +362,9 @@ where
                         // discovery regardless of whether the eventually property is now satisfied
                         // (i.e. it might be falsifiable via a different path).
                         is_awaiting_discoveries = true;
+                        if trigger.is_some_and(|t| t(model, &state)) {
+                            ebits.insert(i);
+                        }
                         if eventually(model, &state) {
                             ebits.remove(i);
                         }
@@ -547,6 +552,30 @@ mod test {
             .unwrap();
         assert_eq!(path.loop_start(), Some(1));
         assert_eq!(path.into_states(), vec![0, 2, 4, 2]);
+    }
+
+    #[test]
+    fn can_discover_a_loop_after_a_leads_to_trigger() {
+        let odd = || Property::leads_to("odd", |_, s| *s == 2, |_, s| s % 2 == 1);
+        let path = DGraph::with_property(odd())
+            .with_path(vec![1, 2, 4, 2])
+            .checker()
+            .spawn_simulation(0, UniformChooser)
+            .join()
+            .discovery("odd")
+            .unwrap();
+        assert_eq!(
+            (path.loop_start(), path.into_states()),
+            (Some(1), vec![1, 2, 4, 2])
+        );
+        // The cycle passes 1 before reaching the trigger.
+        DGraph::with_property(odd())
+            .with_path(vec![0, 1, 2, 4, 0])
+            .checker()
+            .target_state_count(1_000)
+            .spawn_simulation(0, UniformChooser)
+            .join()
+            .assert_no_discovery("odd");
     }
 
     #[test]

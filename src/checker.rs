@@ -594,8 +594,10 @@ type EventuallyBits = id_set::IdSet;
 type Discovery = (Vec<usize>, Option<usize>);
 
 /// Whether a path from an init state falsifies an `eventually` property: its condition never holds
-/// on the path, which ends in a state with no successors or in a cycle that, for each class of
-/// [`Model::fairness`], takes one of its actions or passes a state where none is enabled.
+/// after the init state, or after a state satisfying its trigger, on a path that ends in a state
+/// with no successors or in a cycle that, for each class of [`Model::fairness`], takes one of its
+/// actions or passes a state where none is enabled. A cycle repeats, so its condition must not hold
+/// anywhere on it.
 fn falsifies<M: Model>(
     model: &M,
     property: &Property<M>,
@@ -614,8 +616,8 @@ where
             .collect()
     };
     let (last, rest) = path.split_last().unwrap();
-    let ends = next(&last.0).is_empty();
-    let loops = (0..rest.len()).any(|j| {
+    let ends = next(&last.0).is_empty().then_some(rest.len());
+    let loops = (0..rest.len()).filter(|&j| {
         rest[j].0 == last.0
             && fairness.iter().all(|f| {
                 path[j..].iter().any(|(s, a)| {
@@ -628,7 +630,14 @@ where
                 })
             })
     });
-    (ends || loops) && path.iter().all(|(s, _)| !(property.condition)(model, s))
+    ends.into_iter().chain(loops).any(|end| {
+        (0..path.len()).any(|i| {
+            property.trigger.map_or(i == 0, |t| t(model, &path[i].0))
+                && path[i.min(end)..]
+                    .iter()
+                    .all(|(s, _)| !(property.condition)(model, s))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -639,6 +648,44 @@ mod test_eventually_property_checker {
 
     fn eventually_odd() -> Property<DGraph> {
         Property::eventually("odd", |_, s| s % 2 == 1)
+    }
+
+    fn two_leads_to_odd() -> Property<DGraph> {
+        Property::leads_to("odd", |_, s| *s == 2, |_, s| s % 2 == 1)
+    }
+
+    #[test]
+    fn can_validate_leads_to() {
+        // 0 never reaches an odd state, but 2 does.
+        DGraph::with_property(two_leads_to_odd())
+            .with_path(vec![0, 0])
+            .with_path(vec![4, 2, 3, 2])
+            .check()
+            .assert_properties();
+    }
+
+    #[test]
+    fn can_discover_leads_to_counterexample() {
+        // 1 is odd, but no state after 2 is.
+        let path = DGraph::with_property(two_leads_to_odd())
+            .with_path(vec![1, 2, 4, 2])
+            .check()
+            .discovery("odd")
+            .unwrap();
+        assert_eq!(
+            (path.loop_start(), path.into_states()),
+            (Some(1), vec![1, 2, 4, 2])
+        );
+        // 4 starts the path before 5 and starts the cycle after 2.
+        let path = DGraph::with_property(two_leads_to_odd())
+            .with_path(vec![4, 5, 2, 4, 6, 4])
+            .check()
+            .discovery("odd")
+            .unwrap();
+        assert_eq!(
+            (path.loop_start(), path.into_states()),
+            (Some(3), vec![4, 5, 2, 4, 6, 4])
+        );
     }
 
     #[test]
@@ -796,10 +843,16 @@ mod test_eventually_property_checker {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) % n
         };
-        let classes: [fn(&DGraph, &u8) -> bool; 3] =
-            [|_, a| a % 3 == 0, |_, a| *a < 3, |_, a| *a == 5];
+        type Condition = fn(&DGraph, &u8) -> bool;
+        let classes: [Condition; 3] = [|_, a| a % 3 == 0, |_, a| *a < 3, |_, a| *a == 5];
+        let triggers: [Option<Condition>; 3] =
+            [None, Some(|_, s| *s == 2), Some(|_, s| s % 3 == 0)];
         for _ in 0..3_000 {
-            let mut graph = DGraph::with_property(eventually_odd());
+            let trigger = triggers[random(3) as usize];
+            let mut graph = DGraph::with_property(match trigger {
+                None => eventually_odd(),
+                Some(trigger) => Property::leads_to("odd", trigger, |_, s| s % 2 == 1),
+            });
             let (mut inits, mut edges, mut fair) = (Vec::new(), Vec::new(), Vec::new());
             for _ in 0..1 + random(3) {
                 let path: Vec<u8> = (0..1 + random(6)).map(|_| random(7) as u8).collect();
@@ -819,10 +872,22 @@ mod test_eventually_property_checker {
                     .filter(move |e| e.0 as usize == s)
                     .map(|e| e.1 as usize)
             };
-            // The states reachable from an even init state through even states, and which of
-            // them follow each other there.
+            // The states reachable from an even init state, or an even reachable state satisfying
+            // the trigger, through even states, and which of them follow each other there.
+            let mut reachable: Vec<bool> = (0..7).map(|s| inits.contains(&(s as u8))).collect();
+            for _ in 0..7 {
+                for &(a, b) in &edges {
+                    reachable[b as usize] |= reachable[a as usize];
+                }
+            }
             let mut region: Vec<bool> = (0..7)
-                .map(|s| s % 2 == 0 && inits.contains(&(s as u8)))
+                .map(|s| {
+                    s % 2 == 0
+                        && match trigger {
+                            None => inits.contains(&(s as u8)),
+                            Some(trigger) => reachable[s] && trigger(&graph, &(s as u8)),
+                        }
+                })
                 .collect();
             let mut reach = [[false; 7]; 7];
             for _ in 0..7 {

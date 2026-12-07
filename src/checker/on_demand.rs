@@ -78,6 +78,7 @@ where
             for (i, p) in model.properties().iter().enumerate() {
                 if let Property {
                     expectation: Expectation::Eventually,
+                    trigger: None,
                     ..
                 } = p
                 {
@@ -337,6 +338,7 @@ where
                     Property {
                         expectation: Expectation::Eventually,
                         condition: eventually,
+                        trigger,
                         ..
                     } => {
                         // The checker early exits after finding discoveries for every property,
@@ -345,6 +347,9 @@ where
                         // discovery regardless of whether the eventually property is now satisfied
                         // (i.e. it might be falsifiable via a different path).
                         is_awaiting_discoveries = true;
+                        if trigger.is_some_and(|t| t(model, &state)) {
+                            ebits.insert(i);
+                        }
                         if eventually(model, &state) {
                             ebits.remove(i);
                         }
@@ -482,8 +487,34 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::test_util::dgraph::DGraph;
     use crate::test_util::linear_equation_solver::*;
     use crate::*;
+
+    #[test]
+    fn can_discover_a_dead_end_after_a_leads_to_trigger() {
+        // Like Explorer, wait for the checker to finish rather than join its threads.
+        let checked = |path| {
+            let checker =
+                DGraph::with_property(Property::leads_to("odd", |_, s| *s == 2, |_, s| s % 2 == 1))
+                    .with_path(path)
+                    .checker()
+                    .spawn_on_demand();
+            checker.run_to_completion();
+            while !checker.is_done() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            checker
+        };
+        assert_eq!(
+            checked(vec![1, 2, 4])
+                .discovery("odd")
+                .unwrap()
+                .into_states(),
+            vec![1, 2, 4]
+        );
+        checked(vec![1, 2, 3]).assert_properties();
+    }
 
     #[test]
     fn visits_states_in_bfs_order() {

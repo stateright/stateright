@@ -158,6 +158,7 @@ where
             expectation,
             name,
             condition,
+            trigger: None,
         });
         self
     }

@@ -5,7 +5,7 @@ use crate::{Expectation, Fairness, Fingerprint, HasDiscoveries, Model, fingerpri
 use dashmap::DashMap;
 use id_set::IdSet;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -47,6 +47,7 @@ where
                 }
                 if let Some(discovery) = counterexample(
                     &*model,
+                    property.trigger,
                     property.condition,
                     &fairness,
                     target_max_depth,
@@ -81,12 +82,14 @@ struct Node<State> {
     todo: Vec<(usize, State, IdSet)>,
 }
 
-/// Finds the action indices of a path on which `condition` never holds and that ends either in a
-/// state with no successors or in a fair cycle, with the index of the state that cycle returns to,
-/// using Tarjan's algorithm over the states where it does not hold. Node ids are assigned in
-/// visiting order, so a node's id is also its Tarjan index.
+/// Finds the action indices of a path through an init state, or a state satisfying `trigger` if
+/// any, after which `condition` never holds, and that ends either in a state with no successors or
+/// in a fair cycle, with the index of the state that cycle returns to. It searches from each such
+/// state, found breadth first, with Tarjan's algorithm over the states where `condition` does not
+/// hold. Node ids are assigned in visiting order, so a node's id is also its Tarjan index.
 fn counterexample<M>(
     model: &M,
+    trigger: Option<fn(&M, &M::State) -> bool>,
     condition: fn(&M, &M::State) -> bool,
     fairness: &[Fairness<M>],
     target_max_depth: Option<NonZeroUsize>,
@@ -100,17 +103,45 @@ where
     let mut nodes: Vec<Node<M::State>> = Vec::new();
     let mut stack = Vec::new();
     let mut actions = Vec::new();
-    for (init, state) in model.init_states().into_iter().enumerate() {
+    let mut count = 0;
+    let mut seen = HashSet::new();
+    let mut roots: VecDeque<_> = model
+        .init_states()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| model.within_boundary(s) && seen.insert(fingerprint(s)))
+        .map(|(i, s)| (s, vec![i]))
+        .collect();
+    while let Some((state, mut path)) = roots.pop_front() {
+        if let Some(trigger) = trigger {
+            count += 1;
+            if count % 1024 == 0 && stop(count) {
+                return None;
+            }
+            if target_max_depth.is_none_or(|d| path.len() < d.get()) {
+                model.actions(&state, &mut actions);
+                for (a, action) in actions.drain(..).enumerate() {
+                    if let Some(t) = model.next_state(&state, action) {
+                        if model.within_boundary(&t) && seen.insert(fingerprint(&t)) {
+                            roots.push_back((t, [&path[..], &[a]].concat()));
+                        }
+                    }
+                }
+            }
+            if !trigger(model, &state) {
+                continue;
+            }
+        }
         let fp = fingerprint(&state);
-        if !model.within_boundary(&state) || condition(model, &state) || ids.contains_key(&fp) {
+        if condition(model, &state) || ids.contains_key(&fp) {
             continue;
         }
-        let mut path = vec![init];
         let mut frames = Vec::new();
         let mut next = Some((fp, state));
         loop {
             if let Some((fp, state)) = next.take() {
-                if nodes.len() % 1024 == 0 && stop(nodes.len()) {
+                count += 1;
+                if count % 1024 == 0 && stop(count) {
                     return None;
                 }
                 let n = nodes.len();

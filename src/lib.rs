@@ -274,6 +274,9 @@ pub struct Property<M: Model> {
     pub expectation: Expectation,
     pub name: &'static str,
     pub condition: fn(&M, &M::State) -> bool,
+    /// For an `eventually` property, the states from which its condition must eventually hold,
+    /// or the init states if `None`.
+    pub trigger: Option<fn(&M, &M::State) -> bool>,
 }
 impl<M: Model> Property<M> {
     /// An invariant that defines a [safety
@@ -284,6 +287,7 @@ impl<M: Model> Property<M> {
             expectation: Expectation::Always,
             name,
             condition,
+            trigger: None,
         }
     }
 
@@ -300,6 +304,25 @@ impl<M: Model> Property<M> {
             expectation: Expectation::Eventually,
             name,
             condition,
+            trigger: None,
+        }
+    }
+
+    /// A [liveness property](https://en.wikipedia.org/wiki/Liveness) that each state satisfying
+    /// `trigger` leads to one satisfying `condition`, i.e. TLA+'s `trigger ~> condition`, which
+    /// holds at once if both hold in the same state. The model checker will try to discover a
+    /// counterexample path through a state satisfying `trigger`, after which `condition` never holds,
+    /// to a terminal state or a cycle, as for [`Property::eventually`].
+    pub fn leads_to(
+        name: &'static str,
+        trigger: fn(&M, &M::State) -> bool,
+        condition: fn(&M, &M::State) -> bool,
+    ) -> Property<M> {
+        Property {
+            expectation: Expectation::Eventually,
+            name,
+            condition,
+            trigger: Some(trigger),
         }
     }
 
@@ -310,6 +333,7 @@ impl<M: Model> Property<M> {
             expectation: Expectation::Sometimes,
             name,
             condition,
+            trigger: None,
         }
     }
 }
@@ -319,6 +343,7 @@ impl<M: Model> Clone for Property<M> {
             expectation: self.expectation.clone(),
             name: self.name,
             condition: self.condition,
+            trigger: self.trigger,
         }
     }
 }
