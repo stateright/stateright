@@ -710,6 +710,34 @@ mod test_eventually_property_checker {
 }
 
 #[cfg(test)]
+mod test_first_discovery {
+    use crate::test_util::dgraph::DGraph;
+    use crate::{Checker, Model, Property};
+
+    #[test]
+    fn reports_a_shortest_counterexample_while_other_properties_keep_it_checking() {
+        // "six" is never reached, so the check visits every violating state.
+        let graph = || {
+            DGraph::with_properties(vec![
+                Property::always("below 2", |_, s| *s < 2),
+                Property::sometimes("six", |_, s| *s == 6),
+            ])
+            .with_path(vec![0, 1, 2, 3, 4])
+        };
+        let bfs = graph().checker().spawn_bfs().join();
+        assert_eq!(
+            bfs.discovery("below 2").unwrap().into_states(),
+            vec![0, 1, 2]
+        );
+        let dfs = graph().checker().spawn_dfs().join();
+        assert_eq!(
+            dfs.discovery("below 2").unwrap().into_states(),
+            vec![0, 1, 2]
+        );
+    }
+}
+
+#[cfg(test)]
 mod test_path {
     use super::*;
     use crate::test_util::linear_equation_solver::LinearEquation;

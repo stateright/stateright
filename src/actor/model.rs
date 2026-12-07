@@ -1149,7 +1149,8 @@ mod test {
                 .unwrap()
                 .last_state()
                 .actor_states,
-            vec![Arc::new(5), Arc::new(5)]
+            // BFS keeps the first example it finds, where one actor reaches the max
+            vec![Arc::new(4), Arc::new(5)]
         );
     }
 
