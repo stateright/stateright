@@ -1,6 +1,6 @@
 //! Private module for selective re-export.
 
-use crate::checker::{Checker, Expectation, Path, liveness};
+use crate::checker::{Checker, Discovery, Expectation, Path, liveness};
 use crate::job_market::JobBroker;
 use crate::{CheckerBuilder, CheckerVisitor, Fingerprint, Model, Property, fingerprint};
 use dashmap::DashMap;
@@ -31,8 +31,8 @@ pub(crate) struct BfsChecker<M: Model> {
     // In the original fingerprint-based Path construction, the value type of `discovery` was a
     // single fingerprint since the path could be reconstructed in reverse using the parent
     // relationships in `generated`. However, with action indices encoding, this is not possible,
-    // so we must store a Vec (like in dfs.rs).
-    discoveries: Arc<DashMap<&'static str, Vec<usize>>>,
+    // so we must store a Vec (like in dfs.rs), with the loop start of a path ending in a cycle.
+    discoveries: Arc<DashMap<&'static str, Discovery>>,
     liveness_done: Arc<AtomicBool>,
 }
 type Job<State> = (State, Fingerprint, NonZeroUsize, Vec<usize>);
@@ -190,7 +190,7 @@ where
             BuildHasherDefault<NoHashHasher<u64>>,
         >,
         pending: &mut VecDeque<Job<M::State>>,
-        discoveries: &DashMap<&'static str, Vec<usize>>,
+        discoveries: &DashMap<&'static str, Discovery>,
         visitor: &Option<Box<dyn CheckerVisitor<M> + Send + Sync>>,
         mut max_count: usize,
         target_max_depth: Option<NonZeroUsize>,
@@ -253,7 +253,7 @@ where
                             // Races other threads, but keeps the first found, which BFS finds on a shortest path.
                             discoveries
                                 .entry(property.name)
-                                .or_insert_with(|| action_path.clone());
+                                .or_insert_with(|| (action_path.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -267,7 +267,7 @@ where
                             // Races other threads, but keeps the first found, which BFS finds on a shortest path.
                             discoveries
                                 .entry(property.name)
-                                .or_insert_with(|| action_path.clone());
+                                .or_insert_with(|| (action_path.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -353,7 +353,11 @@ where
             .map(|mapref| {
                 (
                     *mapref.key(),
-                    Path::from_action_indices(self.model(), VecDeque::from(mapref.value().clone())),
+                    Path::from_action_indices(
+                        self.model(),
+                        VecDeque::from(mapref.value().0.clone()),
+                    )
+                    .with_loop_start(mapref.value().1),
                 )
             })
             .collect()

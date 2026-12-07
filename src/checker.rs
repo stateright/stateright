@@ -603,6 +603,10 @@ pub trait Checker<M: Model> {
 // a counterexample to the property.
 type EventuallyBits = id_set::IdSet;
 
+// A discovery's action indices, and for a path ending in a cycle, the index of the state its last
+// action returns to.
+type Discovery = (Vec<usize>, Option<usize>);
+
 #[cfg(test)]
 mod test_eventually_property_checker {
     use crate::test_util::dgraph::DGraph;
@@ -682,7 +686,9 @@ mod test_eventually_property_checker {
         let bfs = cycle().checker().spawn_bfs().join();
         let dfs = cycle().checker().spawn_dfs().join();
         for path in [bfs.discovery("odd"), dfs.discovery("odd")] {
-            assert_eq!(path.unwrap().into_states(), vec![0, 2, 4, 2]);
+            let path = path.unwrap();
+            assert_eq!(path.loop_start(), Some(1));
+            assert_eq!(path.into_states(), vec![0, 2, 4, 2]);
         }
         bfs.assert_discovery("odd", vec![2, 4, 2]);
         // Revisiting 4 on a path where no state is odd, after first visiting it from 1.
@@ -740,13 +746,15 @@ mod test_eventually_property_checker {
                 "inits={inits:?} edges={edges:?}"
             );
             if let Some(path) = discovery {
+                let loop_start = path.loop_start();
                 let states = path.into_states();
                 let last = *states.last().unwrap();
                 assert!(states.windows(2).all(|w| edges.contains(&(w[0], w[1]))));
                 assert!(states.iter().all(|s| s % 2 == 0));
-                assert!(
-                    successors(last).next().is_none() || states[..states.len() - 1].contains(&last)
-                );
+                match loop_start {
+                    Some(i) => assert_eq!(states[i], last),
+                    None => assert!(successors(last).next().is_none()),
+                }
             }
         }
     }
@@ -824,6 +832,8 @@ mod test_path {
 #[cfg(test)]
 mod test_report {
     use super::*;
+    use crate::test_util::dgraph::DGraph;
+    use crate::{Model, Property};
     use crate::{report::WriteReporter, test_util::linear_equation_solver::LinearEquation};
 
     #[test]
@@ -850,6 +860,26 @@ mod test_report {
                 - IncreaseX\n\
                 - IncreaseY\n\
                 Action index path: 0/0/0/1\n"
+            ),
+            "Output did not end as expected (see test). output={output:?}`"
+        );
+
+        // A counterexample that ends in a cycle
+        let mut written: Vec<u8> = Vec::new();
+        DGraph::with_property(Property::eventually("odd", |_, s| s % 2 == 1))
+            .with_path(vec![0, 2, 4, 2])
+            .check()
+            .report(&mut WriteReporter::new(&mut written));
+        let output = String::from_utf8(written).unwrap();
+        assert!(
+            output.ends_with(
+                "\
+                Discovered \"odd\" counterexample Path[3]:\n\
+                - 2\n\
+                Loop:\n\
+                - 4\n\
+                - 2\n\
+                Action index path: 0/0/0/0\n"
             ),
             "Output did not end as expected (see test). output={output:?}`"
         );

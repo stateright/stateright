@@ -1,5 +1,6 @@
 //! Private module for selective re-export.
 
+use crate::checker::Discovery;
 use crate::{Expectation, Fingerprint, HasDiscoveries, Model, fingerprint};
 use dashmap::DashMap;
 use std::collections::{HashMap, VecDeque};
@@ -14,7 +15,7 @@ use std::time::SystemTime;
 /// one requires a sequential search, and sets the returned flag once done.
 pub(crate) fn spawn<M>(
     model: Arc<M>,
-    discoveries: Arc<DashMap<&'static str, Vec<usize>>>,
+    discoveries: Arc<DashMap<&'static str, Discovery>>,
     finish_when: Arc<HasDiscoveries>,
     close_at: Option<SystemTime>,
     target_state_count: Option<NonZeroUsize>,
@@ -69,14 +70,15 @@ struct Node<State> {
 }
 
 /// Finds the action indices of a path on which `condition` never holds and that ends either in a
-/// state with no successors or in a cycle, using Tarjan's algorithm over the states where it does
-/// not hold. Node ids are assigned in visiting order, so a node's id is also its Tarjan index.
+/// state with no successors or in a cycle, with the index of the state that cycle returns to, using
+/// Tarjan's algorithm over the states where it does not hold. Node ids are assigned in visiting
+/// order, so a node's id is also its Tarjan index.
 fn counterexample<M>(
     model: &M,
     condition: fn(&M, &M::State) -> bool,
     target_max_depth: Option<NonZeroUsize>,
     stop: &dyn Fn(usize) -> bool,
-) -> Option<Vec<usize>>
+) -> Option<Discovery>
 where
     M: Model,
     M::State: Hash,
@@ -115,7 +117,7 @@ where
                         }
                     }
                     if ends {
-                        return Some(path);
+                        return Some((path, None));
                     }
                     todo.reverse();
                 }
@@ -152,8 +154,9 @@ where
             if nodes[u].low == u {
                 // The nodes above `u` on the stack form its strongly connected component.
                 if stack.last() != Some(&u) || nodes[u].edges.iter().any(|&(_, v)| v == u) {
+                    let loop_start = path.len() - 1;
                     path.extend(cycle(&nodes, u));
-                    return Some(path);
+                    return Some((path, Some(loop_start)));
                 }
                 stack.pop();
                 nodes[u].on_stack = false;
