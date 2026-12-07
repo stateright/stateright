@@ -196,6 +196,7 @@ where
     M: Model,
     M::State: Hash,
 {
+    let strong: IdSet = (0..fairness.len()).filter(|&c| fairness[c].1).collect();
     let mut ids: HashMap<Fingerprint, usize> = HashMap::new();
     let mut nodes: Vec<Node<M::State>> = Vec::new();
     let mut stack = Vec::new();
@@ -301,20 +302,20 @@ where
                 // The nodes above `u` on the stack form its strongly connected component, which
                 // has a fair cycle if no fairness class stays enabled in it without being taken.
                 let component = stack.split_off(stack.iter().rposition(|&n| n == u).unwrap());
-                let mut cyclic = false;
-                let mut unfair = IdSet::new_filled(fairness.len());
-                for &m in &component {
-                    unfair.inplace_intersection(&nodes[m].enabled);
-                    for (_, v, classes) in &nodes[m].edges {
-                        if *v >= u && nodes[*v].on_stack {
-                            cyclic = true;
-                            unfair.inplace_difference(classes);
+                if let Some(part) = fair_part(&nodes, &component, &strong, fairness.len()) {
+                    // Into the fair part of the component, then around it.
+                    let mut start = u;
+                    if !part.contains(&u) {
+                        let into = steps(&nodes, &|v| v >= u && nodes[v].on_stack, u, |e| {
+                            part.contains(&e.1)
+                        });
+                        for (a, v) in into {
+                            path.push(a);
+                            start = v;
                         }
                     }
-                }
-                if cyclic && unfair.is_empty() {
                     let loop_start = path.len() - 1;
-                    path.extend(cycle(&nodes, u, fairness.len()));
+                    path.extend(cycle(&nodes, &part, start, &strong, fairness.len()));
                     return Some((path, Some(loop_start)));
                 }
                 for m in component {
@@ -332,24 +333,133 @@ where
     None
 }
 
-/// The action indices of a cycle from `root` within the strongly connected component it roots that,
-/// for each fairness class, takes one of its actions or passes a state where none is enabled.
-fn cycle<State>(nodes: &[Node<State>], root: usize, classes: usize) -> Vec<usize> {
-    let mut at = root;
-    let mut actions = Vec::new();
-    for c in 0..classes {
-        if nodes[at].enabled.contains(c) {
-            for (a, v) in steps(nodes, root, at, |(_, v, taken)| {
-                taken.contains(c) || !nodes[*v].enabled.contains(c)
-            }) {
-                actions.push(a);
-                at = v;
+/// The nodes of a strongly connected part of `members` with a fair cycle, if any: a cycle on which
+/// no weak class stays enabled without being taken, and each strong class enabled anywhere is taken.
+/// A strong class enabled but never taken rules out the nodes that enable it, so the rest splits into
+/// smaller parts to try.
+fn fair_part<State>(
+    nodes: &[Node<State>],
+    members: &[usize],
+    strong: &IdSet,
+    classes: usize,
+) -> Option<HashSet<usize>> {
+    let part: HashSet<usize> = members.iter().copied().collect();
+    let (mut everywhere, mut anywhere) = (IdSet::new_filled(classes), IdSet::new());
+    let (mut taken, mut cyclic) = (IdSet::new(), false);
+    for &m in members {
+        everywhere.inplace_intersection(&nodes[m].enabled);
+        anywhere.inplace_union(&nodes[m].enabled);
+        for (_, v, edge) in &nodes[m].edges {
+            if part.contains(v) {
+                cyclic = true;
+                taken.inplace_union(edge);
             }
         }
     }
-    if at != root || actions.is_empty() {
+    everywhere.inplace_difference(&taken);
+    if !cyclic || !everywhere.is_empty() {
+        return None;
+    }
+    anywhere.inplace_intersection(strong);
+    anywhere.inplace_difference(&taken);
+    if anywhere.is_empty() {
+        return Some(part);
+    }
+    let rest: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|&m| nodes[m].enabled.is_disjoint(&anywhere))
+        .collect();
+    components(nodes, &rest)
+        .into_iter()
+        .find_map(|c| fair_part(nodes, &c, strong, classes))
+}
+
+/// The strongly connected components of `members`, through the edges between them: Tarjan's
+/// algorithm again, over the edges recorded while their nodes were on the stack.
+fn components<State>(nodes: &[Node<State>], members: &[usize]) -> Vec<Vec<usize>> {
+    let part: HashSet<usize> = members.iter().copied().collect();
+    let (mut index, mut low) = (HashMap::new(), HashMap::new());
+    let (mut stack, mut on_stack, mut found) = (Vec::new(), HashSet::new(), Vec::new());
+    for &root in members {
+        if index.contains_key(&root) {
+            continue;
+        }
+        let mut frames = vec![(root, 0)];
+        while let Some(&(n, edge)) = frames.last() {
+            if edge == 0 && !index.contains_key(&n) {
+                index.insert(n, index.len());
+                low.insert(n, index[&n]);
+                stack.push(n);
+                on_stack.insert(n);
+            }
+            match nodes[n].edges.get(edge).map(|e| e.1) {
+                Some(v) => {
+                    frames.last_mut().unwrap().1 += 1;
+                    if !part.contains(&v) {
+                        continue;
+                    }
+                    if !index.contains_key(&v) {
+                        frames.push((v, 0));
+                    } else if on_stack.contains(&v) {
+                        low.insert(n, low[&n].min(index[&v]));
+                    }
+                }
+                None => {
+                    frames.pop();
+                    if low[&n] == index[&n] {
+                        let component =
+                            stack.split_off(stack.iter().rposition(|&m| m == n).unwrap());
+                        component.iter().for_each(|m| {
+                            on_stack.remove(m);
+                        });
+                        found.push(component);
+                    }
+                    if let Some(&(p, _)) = frames.last() {
+                        low.insert(p, low[&p].min(low[&n]));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The action indices of a cycle from `start` within `part` that takes an action of each strong class
+/// enabled in it, and for each weak class takes one of its actions or passes a state where none is
+/// enabled.
+fn cycle<State>(
+    nodes: &[Node<State>],
+    part: &HashSet<usize>,
+    start: usize,
+    strong: &IdSet,
+    classes: usize,
+) -> Vec<usize> {
+    let inside = |v: usize| part.contains(&v);
+    let mut needed = IdSet::new();
+    part.iter()
+        .for_each(|&m| needed.inplace_union(&nodes[m].enabled));
+    needed.inplace_intersection(strong);
+    let mut at = start;
+    let mut actions = Vec::new();
+    for c in 0..classes {
+        let walk = if needed.contains(c) {
+            steps(nodes, &inside, at, |e| e.2.contains(c))
+        } else if !strong.contains(c) && nodes[at].enabled.contains(c) {
+            steps(nodes, &inside, at, |e| {
+                e.2.contains(c) || !nodes[e.1].enabled.contains(c)
+            })
+        } else {
+            continue;
+        };
+        for (a, v) in walk {
+            actions.push(a);
+            at = v;
+        }
+    }
+    if at != start || actions.is_empty() {
         actions.extend(
-            steps(nodes, root, at, |(_, v, _)| *v == root)
+            steps(nodes, &inside, at, |e| e.1 == start)
                 .iter()
                 .map(|s| s.0),
         );
@@ -357,12 +467,11 @@ fn cycle<State>(nodes: &[Node<State>], root: usize, classes: usize) -> Vec<usize
     actions
 }
 
-/// The action indices and nodes of a shortest path from `from` within the strongly connected
-/// component `root` roots, whose nodes are those still on the stack from `root` on, that ends with
-/// an edge `done` accepts.
+/// The action indices and nodes of a shortest path from `from` through the nodes `inside` accepts,
+/// which must be strongly connected, that ends with an edge `done` accepts.
 fn steps<State>(
     nodes: &[Node<State>],
-    root: usize,
+    inside: &dyn Fn(usize) -> bool,
     from: usize,
     done: impl Fn(&Edge) -> bool,
 ) -> Vec<(usize, usize)> {
@@ -371,7 +480,7 @@ fn steps<State>(
     while let Some(n) = queue.pop_front() {
         for edge in nodes[n].edges.iter() {
             let (a, v, _) = *edge;
-            if v < root || !nodes[v].on_stack {
+            if !inside(v) {
                 continue;
             }
             if done(edge) {
@@ -393,5 +502,5 @@ fn steps<State>(
             }
         }
     }
-    unreachable!("a strongly connected component reaches each of its nodes")
+    unreachable!("a strongly connected part reaches each of its nodes")
 }

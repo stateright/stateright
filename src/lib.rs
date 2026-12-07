@@ -365,16 +365,23 @@ impl<M: Model> Clone for Property<M> {
     }
 }
 
-/// A class of actions, such as "the process takes its next step", that cannot stay enabled forever
-/// without one being taken, i.e. TLA+'s weak fairness (`WF`). An action is enabled when it leads to a
-/// state within the boundary. A cycle is only a counterexample to an `eventually` property if, for
-/// each class, it takes one of its actions or passes a state where none is enabled.
-pub struct Fairness<M: Model>(fn(&M, &M::Action) -> bool);
+/// A class of actions, such as "the process takes its next step", that a behavior must take if it
+/// keeps them possible: under weak fairness (TLA+'s `WF`) one that stays enabled, and under strong
+/// fairness (`SF`) one that is enabled again and again. An action is enabled when it leads to a state
+/// within the boundary. A cycle is only a counterexample to an `eventually` property if it takes an
+/// action of each class, or for a weak class passes a state where none is enabled, or for a strong
+/// class enables none.
+pub struct Fairness<M: Model>(fn(&M, &M::Action) -> bool, bool);
 
 impl<M: Model> Fairness<M> {
     /// Weak fairness for the actions that satisfy `condition`.
     pub fn weak(condition: fn(&M, &M::Action) -> bool) -> Self {
-        Fairness(condition)
+        Fairness(condition, false)
+    }
+
+    /// Strong fairness for the actions that satisfy `condition`.
+    pub fn strong(condition: fn(&M, &M::Action) -> bool) -> Self {
+        Fairness(condition, true)
     }
 }
 
