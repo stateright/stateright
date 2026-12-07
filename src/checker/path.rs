@@ -6,14 +6,16 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::Hash;
 
 /// A path of states including actions. i.e. `state --action--> state ... --action--> state`.
+/// A path may end in a cycle, returning to the state at [`path.loop_start()`].
 ///
 /// You can convert to a `Vec<_>` with [`path.into_vec()`]. If you only need the actions, then use
 /// [`path.into_actions()`].
 ///
+/// [`path.loop_start()`]: Path::loop_start
 /// [`path.into_vec()`]: Path::into_vec
 /// [`path.into_actions()`]: Path::into_actions
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Path<State, Action>(Vec<(State, Option<Action>)>);
+pub struct Path<State, Action>(Vec<(State, Option<Action>)>, Option<usize>);
 
 impl<State, Action> Path<State, Action> {
     /// Constructs a path from a model and a sequence of action indices (the 0th index is for the
@@ -84,7 +86,7 @@ Available action indices (none of which match): {:?}"#,
             }
         }
         output.push((last_state, None));
-        Path(output)
+        Path(output, None)
     }
 
     /// Constructs a path from a model, initial state, and a sequence of actions. Panics for inputs
@@ -114,7 +116,7 @@ Available action indices (none of which match): {:?}"#,
         }
         output.push((prev_state, None));
 
-        Some(Path(output))
+        Some(Path(output, None))
     }
 
     /// Determines the final state associated with a particular action indices path.
@@ -135,6 +137,18 @@ Available action indices (none of which match): {:?}"#,
             }
         }
         Some(matching_state)
+    }
+
+    /// Marks the path as ending in a cycle back to the state at `loop_start`.
+    pub(crate) fn with_loop_start(mut self, loop_start: Option<usize>) -> Self {
+        self.1 = loop_start;
+        self
+    }
+
+    /// For a path that ends in a cycle, such as a counterexample to an `eventually` property, the
+    /// index of the state that its last action returns to.
+    pub fn loop_start(&self) -> Option<usize> {
+        self.1
     }
 
     /// Extracts the last state.
@@ -201,7 +215,10 @@ where
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::result::Result<(), std::fmt::Error> {
         writeln!(f, "Path[{}]:", self.0.len() - 1)?;
-        for (_state, action) in &self.0 {
+        for (i, (_state, action)) in self.0.iter().enumerate() {
+            if self.1 == Some(i) {
+                writeln!(f, "Loop:")?;
+            }
             if let Some(action) = action {
                 writeln!(f, "- {action:?}")?;
             }
