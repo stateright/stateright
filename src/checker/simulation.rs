@@ -373,6 +373,7 @@ where
 
             // generate the possible next actions
             model.actions(&state, &mut actions);
+            let mut indices: Vec<usize> = (0..actions.len()).collect();
 
             // generate the next state, repeatedly choosing an action until we get one or there are
             // no actions left to choose.
@@ -384,9 +385,10 @@ where
                     break 'outer;
                 }
 
-                // now pick one
+                // now pick one, noting its index among all the state's actions for the path
                 let index = chooser.choose_action(&mut chooser_state, &state, &actions);
                 let action = actions.swap_remove(index);
+                let index = indices.swap_remove(index);
 
                 // take the chosen action
                 match model.next_state(&state, action) {
@@ -472,6 +474,55 @@ mod test {
     use super::*;
     use crate::test_util::dgraph::DGraph;
     use crate::test_util::linear_equation_solver::*;
+
+    /// Always chooses the first init state and the first action left.
+    #[derive(Clone)]
+    struct First;
+
+    impl<M: Model> Chooser<M> for First {
+        type State = ();
+        fn new_state(&self, _seed: u64) {}
+        fn choose_initial_state(&self, _: &mut (), _: &[M::State]) -> usize {
+            0
+        }
+        fn choose_action(&self, _: &mut (), _: &M::State, _: &[M::Action]) -> usize {
+            0
+        }
+    }
+
+    /// From 0, action 0 is ignored and the others add themselves.
+    struct Ignores;
+
+    impl Model for Ignores {
+        type State = u8;
+        type Action = u8;
+        fn init_states(&self) -> Vec<u8> {
+            vec![0]
+        }
+        fn actions(&self, s: &u8, actions: &mut Vec<u8>) {
+            if *s == 0 {
+                actions.extend([0, 1, 2]);
+            }
+        }
+        fn next_state(&self, s: &u8, a: u8) -> Option<u8> {
+            (a != 0).then_some(s + a)
+        }
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![Property::always("below 2", |_, s| *s < 2)]
+        }
+    }
+
+    #[test]
+    fn records_paths_that_replay_after_an_ignored_action() {
+        // Ignoring action 0 moves action 2 to the front of the actions left.
+        let path = Ignores
+            .checker()
+            .spawn_simulation(0, First)
+            .join()
+            .discovery("below 2")
+            .unwrap();
+        assert_eq!(path.into_actions(), vec![0, 2]);
+    }
 
     #[test]
     fn can_discover_a_loop_that_never_satisfies_an_eventually_property() {
