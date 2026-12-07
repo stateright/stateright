@@ -355,6 +355,13 @@ where
                         }
                     }
                     Property {
+                        expectation: Expectation::Reachable,
+                        ..
+                    } => {
+                        // Only the BFS and DFS checkers check these.
+                        is_awaiting_discoveries = true;
+                    }
+                    Property {
                         expectation: Expectation::Eventually,
                         condition: eventually,
                         trigger,
