@@ -641,9 +641,8 @@ where
 
 /// Whether a path from an init state falsifies an `eventually` property: its condition never holds
 /// after the init state, or after a state satisfying its trigger, on a path that ends in a state
-/// with no successors or in a cycle that, for each class of [`Model::fairness`], takes one of its
-/// actions or passes a state where none is enabled. A cycle repeats, so its condition must not hold
-/// anywhere on it.
+/// with no successors or in a cycle that is fair to each class of [`Model::fairness`]. A cycle
+/// repeats, so its condition must not hold anywhere on it.
 fn falsifies<M: Model>(
     model: &M,
     property: &Property<M>,
@@ -666,14 +665,18 @@ where
     let loops = (0..rest.len()).filter(|&j| {
         rest[j].0 == last.0
             && fairness.iter().all(|f| {
-                path[j..].iter().any(|(s, a)| {
-                    // Simulated paths also record ignored attempts. Only enabled
-                    // actions can count as taking a step in the fairness class.
-                    let enabled = next(s);
-                    !enabled.iter().any(|a| (f.0)(model, a))
-                        || a.as_ref()
-                            .is_some_and(|a| (f.0)(model, a) && enabled.contains(a))
-                })
+                let cycle = &path[j..];
+                let enabled = |s: &M::State| next(s).iter().any(|a| (f.0)(model, a));
+                // Simulation records ignored attempts too. Only an enabled
+                // action can count as taking a step in either fairness class.
+                cycle.iter().any(|(s, a)| {
+                    a.as_ref()
+                        .is_some_and(|a| (f.0)(model, a) && next(s).contains(a))
+                }) || if f.1 {
+                    !cycle.iter().any(|(s, _)| enabled(s))
+                } else {
+                    cycle.iter().any(|(s, _)| !enabled(s))
+                }
             })
     });
     ends.into_iter().chain(loops).any(|end| {
@@ -870,6 +873,44 @@ mod test_eventually_property_checker {
     }
 
     #[test]
+    fn can_ignore_cycles_that_strong_fairness_rules_out() {
+        // 0 and 1 alternate, and only 1 can move to 3: the move is enabled again and again, but not
+        // throughout.
+        let graph = || {
+            DGraph::with_property(Property::eventually("three", |_, s| *s == 3))
+                .with_path(vec![0, 1, 0])
+                .with_path(vec![1, 3])
+        };
+        let path = graph()
+            .with_fairness(|_, a| *a == 3)
+            .check()
+            .discovery("three")
+            .unwrap();
+        assert_eq!(
+            (path.loop_start(), path.into_states()),
+            (Some(0), vec![0, 1, 0])
+        );
+        graph()
+            .with_strong_fairness(|_, a| *a == 3)
+            .check()
+            .assert_properties();
+    }
+
+    #[test]
+    fn can_discover_a_fair_cycle_inside_a_component_that_strong_fairness_rules_out() {
+        // A cycle through 2, which can move to 5, is unfair, but 0 and 4 still cycle without it.
+        let path = DGraph::with_property(Property::eventually("five", |_, s| *s == 5))
+            .with_path(vec![0, 2, 0, 4, 0])
+            .with_path(vec![2, 5])
+            .with_strong_fairness(|_, a| *a == 5)
+            .check()
+            .discovery("five")
+            .unwrap();
+        let (start, states) = (path.loop_start().unwrap(), path.into_states());
+        assert!(!states[start..].contains(&2), "{states:?}");
+    }
+
+    #[test]
     fn can_validate_counterexamples_against_fairness() {
         let graph = DGraph::with_property(eventually_odd())
             .with_path(vec![0, 2, 0, 1])
@@ -878,6 +919,76 @@ mod test_eventually_property_checker {
         assert!(falsifies(&graph, &eventually_odd(), &path));
         let fair = graph.with_fairness(|_, a| *a == 1);
         assert!(!falsifies(&fair, &eventually_odd(), &path));
+        // On a cycle through 0 and 2, only 0 can move to 1.
+        let flicker = || DGraph::with_property(eventually_odd()).with_path(vec![0, 2, 0, 1]);
+        let path = Path::from_actions(&flicker(), 0, &[2, 0])
+            .unwrap()
+            .into_vec();
+        let weak = flicker().with_fairness(|_, a| *a == 1);
+        assert!(falsifies(&weak, &eventually_odd(), &path));
+        let strong = flicker().with_strong_fairness(|_, a| *a == 1);
+        assert!(!falsifies(&strong, &eventually_odd(), &path));
+    }
+
+    type Condition = fn(&DGraph, &u8) -> bool;
+
+    /// Whether a cycle through `set` is fair: one on which each weak class is taken or disabled
+    /// somewhere, and each strong class enabled anywhere is taken. A component with a strong class
+    /// that is enabled but never taken is tried again without the states that enable it.
+    fn fair_cycle(
+        set: &[usize],
+        edges: &[(u8, u8)],
+        weak: &[Condition],
+        strong: &[Condition],
+        graph: &DGraph,
+    ) -> bool {
+        let successors = |s: usize| {
+            edges
+                .iter()
+                .filter(move |e| e.0 as usize == s)
+                .map(|e| e.1 as usize)
+        };
+        let mut reach = vec![vec![false; 7]; 7];
+        for &(a, b) in edges {
+            let (a, b) = (a as usize, b as usize);
+            reach[a][b] |= set.contains(&a) && set.contains(&b);
+        }
+        for k in 0..7 {
+            for i in 0..7 {
+                for j in 0..7 {
+                    reach[i][j] |= reach[i][k] && reach[k][j];
+                }
+            }
+        }
+        set.iter().filter(|&&u| reach[u][u]).any(|&u| {
+            let members: Vec<usize> = set
+                .iter()
+                .copied()
+                .filter(|&m| reach[u][m] && reach[m][u])
+                .collect();
+            let enabled = |m: usize, f: &Condition| successors(m).any(|t| f(graph, &(t as u8)));
+            let taken = |f: &Condition| {
+                members
+                    .iter()
+                    .any(|&m| successors(m).any(|t| members.contains(&t) && f(graph, &(t as u8))))
+            };
+            if !weak
+                .iter()
+                .all(|f| taken(f) || members.iter().any(|&m| !enabled(m, f)))
+            {
+                return false;
+            }
+            let unmet: Vec<&Condition> = strong
+                .iter()
+                .filter(|f| !taken(f) && members.iter().any(|&m| enabled(m, f)))
+                .collect();
+            let rest: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|&m| !unmet.iter().any(|f| enabled(m, f)))
+                .collect();
+            unmet.is_empty() || fair_cycle(&rest, edges, weak, strong, graph)
+        })
     }
 
     #[test]
@@ -889,17 +1000,17 @@ mod test_eventually_property_checker {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) % n
         };
-        type Condition = fn(&DGraph, &u8) -> bool;
         let classes: [Condition; 3] = [|_, a| a % 3 == 0, |_, a| *a < 3, |_, a| *a == 5];
         let triggers: [Option<Condition>; 3] =
             [None, Some(|_, s| *s == 2), Some(|_, s| s % 3 == 0)];
-        for _ in 0..3_000 {
+        for _ in 0..4_000 {
             let trigger = triggers[random(3) as usize];
             let mut graph = DGraph::with_property(match trigger {
                 None => eventually_odd(),
                 Some(trigger) => Property::leads_to("odd", trigger, |_, s| s % 2 == 1),
             });
-            let (mut inits, mut edges, mut fair) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut inits, mut edges) = (Vec::new(), Vec::new());
+            let (mut weak, mut strong) = (Vec::new(), Vec::new());
             for _ in 0..1 + random(3) {
                 let path: Vec<u8> = (0..1 + random(6)).map(|_| random(7) as u8).collect();
                 inits.push(path[0]);
@@ -907,19 +1018,20 @@ mod test_eventually_property_checker {
                 graph = graph.with_path(path);
             }
             for class in classes {
-                if random(3) == 0 {
-                    fair.push(class);
-                    graph = graph.with_fairness(class);
+                match random(4) {
+                    0 => {
+                        weak.push(class);
+                        graph = graph.with_fairness(class);
+                    }
+                    1 => {
+                        strong.push(class);
+                        graph = graph.with_strong_fairness(class);
+                    }
+                    _ => {}
                 }
             }
-            let successors = |s: usize| {
-                edges
-                    .iter()
-                    .filter(move |e| e.0 as usize == s)
-                    .map(|e| e.1 as usize)
-            };
             // The states reachable from an even init state, or an even reachable state satisfying
-            // the trigger, through even states, and which of them follow each other there.
+            // the trigger, through even states.
             let mut reachable: Vec<bool> = (0..7).map(|s| inits.contains(&(s as u8))).collect();
             for _ in 0..7 {
                 for &(a, b) in &edges {
@@ -935,43 +1047,24 @@ mod test_eventually_property_checker {
                         }
                 })
                 .collect();
-            let mut reach = [[false; 7]; 7];
             for _ in 0..7 {
                 for &(a, b) in &edges {
                     region[b as usize] |= region[a as usize] && b % 2 == 0;
                 }
             }
-            for &(a, b) in &edges {
-                reach[a as usize][b as usize] = region[a as usize] && region[b as usize];
-            }
-            for k in 0..7 {
-                for i in 0..7 {
-                    for j in 0..7 {
-                        reach[i][j] |= reach[i][k] && reach[k][j];
-                    }
-                }
-            }
-            // A strongly connected component is fair if each class is taken in it or is disabled
-            // in one of its states.
-            let fair_cycle = |u: usize| {
-                let member = |m: usize| reach[u][m] && reach[m][u];
-                reach[u][u]
-                    && fair.iter().all(|f| {
-                        (0..7).filter(|&m| member(m)).any(|m| {
-                            !successors(m).any(|t| f(&graph, &(t as u8)))
-                                || successors(m).any(|t| member(t) && f(&graph, &(t as u8)))
-                        })
-                    })
-            };
-            let falsified =
-                (0..7).any(|s| region[s] && (successors(s).next().is_none() || fair_cycle(s)));
+            let states: Vec<usize> = (0..7).filter(|&s| region[s]).collect();
+            let falsified = states
+                .iter()
+                .any(|&s| !edges.iter().any(|e| e.0 as usize == s))
+                || fair_cycle(&states, &edges, &weak, &strong, &graph);
             let checker = graph.clone().check();
             let discovery = checker.discovery("odd");
             assert_eq!(
                 discovery.is_some(),
                 falsified,
-                "inits={inits:?} edges={edges:?} fair={}",
-                fair.len()
+                "inits={inits:?} edges={edges:?} weak={} strong={}",
+                weak.len(),
+                strong.len()
             );
             if let Some(path) = discovery {
                 if let Some(i) = path.loop_start() {
