@@ -1,8 +1,10 @@
 //! Private module for selective re-export.
 
 use crate::checker::Discovery;
-use crate::{Expectation, Fingerprint, HasDiscoveries, Model, fingerprint};
+use crate::{Expectation, Fairness, Fingerprint, HasDiscoveries, Model, fingerprint};
 use dashmap::DashMap;
+use id_set::IdSet;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -32,6 +34,7 @@ where
         .spawn(move || {
             let _guard = guard;
             let properties = model.properties();
+            let fairness = model.fairness();
             let stop = |count: usize| {
                 close_at.is_some_and(|t| SystemTime::now() >= t)
                     || target_state_count.is_some_and(|t| t.get() <= count)
@@ -42,10 +45,14 @@ where
                 if property.expectation != Expectation::Eventually {
                     continue;
                 }
-                if let Some(path) =
-                    counterexample(&*model, property.condition, target_max_depth, &stop)
-                {
-                    discoveries.insert(property.name, path);
+                if let Some(discovery) = counterexample(
+                    &*model,
+                    property.condition,
+                    &fairness,
+                    target_max_depth,
+                    &stop,
+                ) {
+                    discoveries.insert(property.name, discovery);
                 }
             }
         })
@@ -62,20 +69,26 @@ impl Drop for Done {
     }
 }
 
+/// An action index, the node it leads to and the fairness classes it is in.
+type Edge = (usize, usize, IdSet);
+
 struct Node<State> {
     low: usize,
     on_stack: bool,
-    edges: Vec<(usize, usize)>,
-    todo: Vec<(usize, State)>,
+    /// The fairness classes of the actions enabled in this node's state.
+    enabled: IdSet,
+    edges: Vec<Edge>,
+    todo: Vec<(usize, State, IdSet)>,
 }
 
 /// Finds the action indices of a path on which `condition` never holds and that ends either in a
-/// state with no successors or in a cycle, with the index of the state that cycle returns to, using
-/// Tarjan's algorithm over the states where it does not hold. Node ids are assigned in visiting
-/// order, so a node's id is also its Tarjan index.
+/// state with no successors or in a fair cycle, with the index of the state that cycle returns to,
+/// using Tarjan's algorithm over the states where it does not hold. Node ids are assigned in
+/// visiting order, so a node's id is also its Tarjan index.
 fn counterexample<M>(
     model: &M,
     condition: fn(&M, &M::State) -> bool,
+    fairness: &[Fairness<M>],
     target_max_depth: Option<NonZeroUsize>,
     stop: &dyn Fn(usize) -> bool,
 ) -> Option<Discovery>
@@ -102,16 +115,20 @@ where
                 }
                 let n = nodes.len();
                 ids.insert(fp, n);
-                let mut todo = Vec::new();
+                let (mut enabled, mut todo) = (IdSet::new(), Vec::new());
                 if target_max_depth.is_none_or(|d| path.len() < d.get()) {
                     let mut ends = true;
                     model.actions(&state, &mut actions);
                     for (a, action) in actions.drain(..).enumerate() {
+                        let classes: IdSet = (0..fairness.len())
+                            .filter(|&c| (fairness[c].0)(model, &action))
+                            .collect();
                         if let Some(t) = model.next_state(&state, action) {
                             if model.within_boundary(&t) {
                                 ends = false;
+                                enabled.inplace_union(&classes);
                                 if !condition(model, &t) {
-                                    todo.push((a, t));
+                                    todo.push((a, t, classes));
                                 }
                             }
                         }
@@ -124,6 +141,7 @@ where
                 nodes.push(Node {
                     low: n,
                     on_stack: true,
+                    enabled,
                     edges: Vec::new(),
                     todo,
                 });
@@ -133,17 +151,17 @@ where
             let Some(&u) = frames.last() else {
                 break;
             };
-            if let Some((a, t)) = nodes[u].todo.pop() {
+            if let Some((a, t, classes)) = nodes[u].todo.pop() {
                 let fp = fingerprint(&t);
                 match ids.get(&fp) {
                     Some(&v) if nodes[v].on_stack => {
-                        nodes[u].edges.push((a, v));
+                        nodes[u].edges.push((a, v, classes));
                         nodes[u].low = nodes[u].low.min(v);
                     }
                     Some(_) => {}
                     None => {
                         let v = nodes.len();
-                        nodes[u].edges.push((a, v));
+                        nodes[u].edges.push((a, v, classes));
                         path.push(a);
                         next = Some((fp, t));
                     }
@@ -152,15 +170,30 @@ where
             }
             frames.pop();
             if nodes[u].low == u {
-                // The nodes above `u` on the stack form its strongly connected component.
-                if stack.last() != Some(&u) || nodes[u].edges.iter().any(|&(_, v)| v == u) {
+                // The nodes above `u` on the stack form its strongly connected component, which
+                // has a fair cycle if no fairness class stays enabled in it without being taken.
+                let component = stack.split_off(stack.iter().rposition(|&n| n == u).unwrap());
+                let mut cyclic = false;
+                let mut unfair = IdSet::new_filled(fairness.len());
+                for &m in &component {
+                    unfair.inplace_intersection(&nodes[m].enabled);
+                    for (_, v, classes) in &nodes[m].edges {
+                        if *v >= u && nodes[*v].on_stack {
+                            cyclic = true;
+                            unfair.inplace_difference(classes);
+                        }
+                    }
+                }
+                if cyclic && unfair.is_empty() {
                     let loop_start = path.len() - 1;
-                    path.extend(cycle(&nodes, u));
+                    path.extend(cycle(&nodes, u, fairness.len()));
                     return Some((path, Some(loop_start)));
                 }
-                stack.pop();
-                nodes[u].on_stack = false;
-                nodes[u].edges = Vec::new();
+                for m in component {
+                    nodes[m].on_stack = false;
+                    nodes[m].enabled = IdSet::new();
+                    nodes[m].edges = Vec::new();
+                }
             }
             if let Some(&p) = frames.last() {
                 nodes[p].low = nodes[p].low.min(nodes[u].low);
@@ -171,32 +204,66 @@ where
     None
 }
 
-/// The action indices of a shortest cycle from `root` within the strongly connected component it
-/// roots, whose nodes are those still on the stack from `root` on.
-fn cycle<State>(nodes: &[Node<State>], root: usize) -> Vec<usize> {
-    let mut parent = HashMap::new();
-    let mut queue = VecDeque::from([root]);
-    while let Some(n) = queue.pop_front() {
-        for &(a, v) in &nodes[n].edges {
-            if v >= root && nodes[v].on_stack && !parent.contains_key(&v) {
-                parent.insert(v, (n, a));
-                queue.push_back(v);
+/// The action indices of a cycle from `root` within the strongly connected component it roots that,
+/// for each fairness class, takes one of its actions or passes a state where none is enabled.
+fn cycle<State>(nodes: &[Node<State>], root: usize, classes: usize) -> Vec<usize> {
+    let mut at = root;
+    let mut actions = Vec::new();
+    for c in 0..classes {
+        if nodes[at].enabled.contains(c) {
+            for (a, v) in steps(nodes, root, at, |(_, v, taken)| {
+                taken.contains(c) || !nodes[*v].enabled.contains(c)
+            }) {
+                actions.push(a);
+                at = v;
             }
         }
-        if parent.contains_key(&root) {
-            break;
-        }
     }
-    let mut actions = Vec::new();
-    let mut n = root;
-    loop {
-        let (from, a) = parent[&n];
-        actions.push(a);
-        n = from;
-        if n == root {
-            break;
-        }
+    if at != root || actions.is_empty() {
+        actions.extend(
+            steps(nodes, root, at, |(_, v, _)| *v == root)
+                .iter()
+                .map(|s| s.0),
+        );
     }
-    actions.reverse();
     actions
+}
+
+/// The action indices and nodes of a shortest path from `from` within the strongly connected
+/// component `root` roots, whose nodes are those still on the stack from `root` on, that ends with
+/// an edge `done` accepts.
+fn steps<State>(
+    nodes: &[Node<State>],
+    root: usize,
+    from: usize,
+    done: impl Fn(&Edge) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut parents = HashMap::new();
+    let mut queue = VecDeque::from([from]);
+    while let Some(n) = queue.pop_front() {
+        for edge in nodes[n].edges.iter() {
+            let (a, v, _) = *edge;
+            if v < root || !nodes[v].on_stack {
+                continue;
+            }
+            if done(edge) {
+                let mut steps = vec![(a, v)];
+                let mut m = n;
+                while m != from {
+                    let (prev, a) = parents[&m];
+                    steps.push((a, m));
+                    m = prev;
+                }
+                steps.reverse();
+                return steps;
+            }
+            if v != from {
+                if let Entry::Vacant(entry) = parents.entry(v) {
+                    entry.insert((n, a));
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+    unreachable!("a strongly connected component reaches each of its nodes")
 }

@@ -1,6 +1,6 @@
 //! Private module for selective re-export.
 
-use crate::checker::{Checker, Discovery, Expectation, Path};
+use crate::checker::{Checker, Discovery, Expectation, Path, falsifies};
 use crate::{CheckerBuilder, CheckerVisitor, Model, Property, fingerprint};
 use dashmap::DashMap;
 use rand::RngExt;
@@ -407,9 +407,12 @@ where
                 };
             }
         }
-        // check the eventually properties
+        // check the eventually properties, on a run that ends in a cycle only if it is fair
+        let path = loop_start.map(|_| {
+            Path::from_action_indices(model, VecDeque::from(action_path.clone())).into_vec()
+        });
         for (i, property) in properties.iter().enumerate() {
-            if ebits.contains(i) {
+            if ebits.contains(i) && path.as_ref().is_none_or(|p| falsifies(model, property, p)) {
                 // Races other threads, but that's fine.
                 discoveries.insert(property.name, (action_path.clone(), loop_start));
             }
@@ -535,6 +538,20 @@ mod test {
             .unwrap();
         assert_eq!(path.loop_start(), Some(1));
         assert_eq!(path.into_states(), vec![0, 2, 4, 2]);
+    }
+
+    #[test]
+    fn ignores_loops_that_are_unfair() {
+        // 0 and 2 cycle, and both can take the fair move to 1.
+        DGraph::with_property(Property::eventually("odd", |_, s| s % 2 == 1))
+            .with_path(vec![0, 2, 0, 1])
+            .with_path(vec![2, 1])
+            .with_fairness(|_, a| *a == 1)
+            .checker()
+            .target_state_count(1_000)
+            .spawn_simulation(0, UniformChooser)
+            .join()
+            .assert_no_discovery("odd");
     }
 
     #[test]

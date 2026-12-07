@@ -244,6 +244,12 @@ pub trait Model: Sized {
         }
     }
 
+    /// Generates the classes of actions that the checker assumes are taken whenever they stay
+    /// enabled, i.e. [`Fairness`], when checking `eventually` properties.
+    fn fairness(&self) -> Vec<Fairness<Self>> {
+        Vec::new()
+    }
+
     /// Indicates whether a state is within the state space that should be model checked.
     fn within_boundary(&self, _state: &Self::State) -> bool {
         true
@@ -286,8 +292,9 @@ impl<M: Model> Property<M> {
     /// discover a counterexample path leading from the initial state through to a
     /// terminal state or a cycle.
     ///
-    /// The BFS and DFS checkers search for these paths on an additional thread, while the
-    /// simulation checker only checks the paths that it simulates.
+    /// A cycle is only a counterexample if it is fair to each class of [`Model::fairness`]. The
+    /// BFS and DFS checkers search for these paths on an additional thread, while the simulation
+    /// checker only checks the paths that it simulates.
     pub fn eventually(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
         Property {
             expectation: Expectation::Eventually,
@@ -313,6 +320,19 @@ impl<M: Model> Clone for Property<M> {
             name: self.name,
             condition: self.condition,
         }
+    }
+}
+
+/// A class of actions, such as "the process takes its next step", that cannot stay enabled forever
+/// without one being taken, i.e. TLA+'s weak fairness (`WF`). An action is enabled when it leads to a
+/// state within the boundary. A cycle is only a counterexample to an `eventually` property if, for
+/// each class, it takes one of its actions or passes a state where none is enabled.
+pub struct Fairness<M: Model>(fn(&M, &M::Action) -> bool);
+
+impl<M: Model> Fairness<M> {
+    /// Weak fairness for the actions that satisfy `condition`.
+    pub fn weak(condition: fn(&M, &M::Action) -> bool) -> Self {
+        Fairness(condition)
     }
 }
 
