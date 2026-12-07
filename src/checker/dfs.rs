@@ -1,6 +1,6 @@
 //! Private module for selective re-export.
 
-use crate::checker::{Checker, EventuallyBits, Expectation, Path};
+use crate::checker::{Checker, Expectation, Path, liveness};
 use crate::job_market::JobBroker;
 use crate::{CheckerBuilder, CheckerVisitor, Fingerprint, Model, Property, fingerprint};
 use dashmap::{DashMap, DashSet};
@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hash};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
@@ -27,8 +27,9 @@ pub(crate) struct DfsChecker<M: Model> {
     max_depth: Arc<AtomicUsize>,
     generated: Arc<DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>>,
     discoveries: Arc<DashMap<&'static str, Vec<usize>>>,
+    liveness_done: Arc<AtomicBool>,
 }
-type Job<State> = (State, Vec<usize>, EventuallyBits, NonZeroUsize);
+type Job<State> = (State, Vec<usize>, NonZeroUsize);
 
 impl<M> DfsChecker<M>
 where
@@ -67,23 +68,10 @@ where
             }
             generated
         });
-        let ebits = {
-            let mut ebits = EventuallyBits::new();
-            for (i, p) in properties.iter().enumerate() {
-                if let Property {
-                    expectation: Expectation::Eventually,
-                    ..
-                } = p
-                {
-                    ebits.insert(i);
-                }
-            }
-            ebits
-        };
         let pending: VecDeque<_> = init_states
             .into_iter()
             .enumerate()
-            .map(|(i, s)| (s, vec![i], ebits.clone(), NonZeroUsize::new(1).unwrap()))
+            .map(|(i, s)| (s, vec![i], NonZeroUsize::new(1).unwrap()))
             .collect();
         let discoveries = Arc::new(DashMap::default());
         let mut handles = Vec::new();
@@ -91,6 +79,15 @@ where
         let close_at = options.timeout.map(|t| SystemTime::now() + t);
         let mut job_broker = JobBroker::new(thread_count, close_at);
         job_broker.push(pending);
+        let (liveness, liveness_done) = liveness::spawn(
+            Arc::clone(&model),
+            Arc::clone(&discoveries),
+            Arc::clone(&finish_when),
+            close_at,
+            target_state_count,
+            target_max_depth,
+        );
+        handles.push(liveness);
 
         for t in 0..thread_count {
             let model = Arc::clone(&model);
@@ -176,6 +173,7 @@ where
             max_depth,
             generated,
             discoveries,
+            liveness_done,
         }
     }
 
@@ -208,7 +206,7 @@ where
             max_count -= 1;
 
             // Done if none pending.
-            let (state, action_indices, mut ebits, max_depth) = match pending.pop_back() {
+            let (state, action_indices, max_depth) = match pending.pop_back() {
                 None => return,
                 Some(pair) => pair,
             };
@@ -238,13 +236,7 @@ where
 
             // Done if discoveries found for all properties.
             let mut is_awaiting_discoveries = false;
-            for (i, property) in properties.iter().enumerate() {
-                if discoveries.contains_key(property.name)
-                    && (property.expectation == Expectation::Eventually)
-                    && !ebits.contains(i)
-                {
-                    continue;
-                }
+            for property in properties.iter() {
                 match property {
                     Property {
                         expectation: Expectation::Always,
@@ -276,18 +268,10 @@ where
                     }
                     Property {
                         expectation: Expectation::Eventually,
-                        condition: eventually,
                         ..
                     } => {
-                        // The checker early exits after finding discoveries for every property,
-                        // and "eventually" property discoveries are only identified at terminal
-                        // states, so if we are here it means we are still awaiting a corresponding
-                        // discovery regardless of whether the eventually property is now satisfied
-                        // (i.e. it might be falsifiable via a different path).
-                        is_awaiting_discoveries = true;
-                        if eventually(model, &state) {
-                            ebits.remove(i);
-                        }
+                        // Checked by the liveness thread, so this only keeps counting states.
+                        is_awaiting_discoveries |= !discoveries.contains_key(property.name);
                     }
                 }
             }
@@ -296,7 +280,6 @@ where
             }
 
             // Otherwise enqueue newly generated states (with related metadata).
-            let mut is_terminal = true;
             model.actions(&state, &mut actions);
             for (action_idx, action) in actions.drain(..).enumerate() {
                 let next_state = match model.next_state(&state, action) {
@@ -311,17 +294,9 @@ where
                 state_count.fetch_add(1, Ordering::Relaxed);
 
                 // Skip if already generated.
-                //
-                // FIXME: we should really include ebits in the fingerprint here --
-                // it is possible to arrive at a DAG join with two different ebits
-                // values, and subsequently treat the fact that some eventually
-                // property held on the path leading to the first visit as meaning
-                // that it holds in the path leading to the second visit -- another
-                // possible false-negative.
                 let _next_fingerprint = if let Some(representative) = symmetry {
                     let representative_fingerprint = fingerprint(&representative(&next_state));
                     if !generated.insert(representative_fingerprint) {
-                        is_terminal = false;
                         continue;
                     }
                     // IMPORTANT: continue the path with the pre-canonicalized state/fingerprint to
@@ -331,22 +306,12 @@ where
                 } else {
                     let next_fingerprint = fingerprint(&next_state);
                     if !generated.insert(next_fingerprint) {
-                        // FIXME: arriving at an already-known state may be a loop (in which case it
-                        // could, in a fancier implementation, be considered a terminal state for
-                        // purposes of eventually-property checking) but it might also be a join in
-                        // a DAG, which makes it non-terminal. These cases can be disambiguated (at
-                        // some cost), but for now we just _don't_ treat them as terminal, and tell
-                        // users they need to explicitly ensure model path-acyclicality when they're
-                        // using eventually properties (using a boundary or empty actions or
-                        // whatever).
-                        is_terminal = false;
                         continue;
                     }
                     next_fingerprint
                 };
 
                 // Otherwise further checking is applicable.
-                is_terminal = false;
                 let mut next_action_indices = Vec::with_capacity(1 + action_indices.len());
                 for idx in &action_indices {
                     next_action_indices.push(*idx);
@@ -355,17 +320,8 @@ where
                 pending.push_back((
                     next_state,
                     next_action_indices,
-                    ebits.clone(),
                     NonZeroUsize::new(max_depth.get() + 1).unwrap(),
                 ));
-            }
-            if is_terminal {
-                for (i, property) in properties.iter().enumerate() {
-                    if ebits.contains(i) {
-                        // Races other threads, but that's fine.
-                        discoveries.insert(property.name, action_indices.clone());
-                    }
-                }
             }
         }
     }
@@ -413,7 +369,8 @@ where
     }
 
     fn is_done(&self) -> bool {
-        self.job_broker.is_closed() || self.discoveries.len() == self.model.properties().len()
+        (self.job_broker.is_closed() && self.liveness_done.load(Ordering::Relaxed))
+            || self.discoveries.len() == self.model.properties().len()
     }
 }
 
