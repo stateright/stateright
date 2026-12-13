@@ -3,7 +3,7 @@
 use crate::checker::{Checker, Expectation, Path};
 use crate::{CheckerBuilder, CheckerVisitor, Model, Property, fingerprint};
 use dashmap::DashMap;
-use rand::Rng;
+use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::collections::{HashMap, HashSet, VecDeque};

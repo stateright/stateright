@@ -203,7 +203,7 @@ fn on_command<A, E>(
         }
         Command::SetTimer(timer, range) => {
             let duration = if range.start < range.end {
-                use rand::Rng;
+                use rand::RngExt;
                 rand::rng().random_range(range.start..range.end)
             } else {
                 range.start
@@ -220,7 +220,7 @@ fn on_command<A, E>(
                 .and_modify(|d| *d = practically_never());
         }
         Command::ChooseRandom(_key, random) => {
-            use rand::prelude::{IndexedRandom, Rng};
+            use rand::prelude::{IndexedRandom, RngExt};
             if random.is_empty() {
                 return;
             }
