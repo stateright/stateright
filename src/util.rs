@@ -136,6 +136,8 @@ impl<V: Eq + Hash, S: BuildHasher + Default> FromIterator<V> for HashableHashSet
 
 impl<V: Hash, S> Hash for HashableHashSet<V, S> {
     fn hash<H: Hasher>(&self, hasher: &mut H) {
+        // Adjacent collections must preserve the boundary between them.
+        self.0.len().hash(hasher);
         BUFFER.with(|buffer| {
             // The cached buffer might already be in use farther up the call stack, so the
             // algorithm reverts to a fallback as needed.
@@ -350,6 +352,8 @@ impl<K: Eq + Hash, V, S: BuildHasher + Default> FromIterator<(K, V)> for Hashabl
 
 impl<K: Hash, V: Hash, S> Hash for HashableHashMap<K, V, S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Adjacent collections must preserve the boundary between them.
+        self.0.len().hash(state);
         BUFFER.with(|buffer| {
             // The cached buffer might already be in use farther up the call stack, so the
             // algorithm reverts to a fallback as needed.
@@ -459,5 +463,70 @@ mod hashable_hash_map_test {
             map
         });
         fingerprint(&map); // No assertion as this test is just checking for a panic.
+    }
+}
+
+#[cfg(test)]
+mod collection_boundaries {
+    use super::*;
+
+    #[derive(Default)]
+    struct Input(Vec<u8>);
+
+    impl Hasher for Input {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+        fn finish(&self) -> u64 {
+            unreachable!()
+        }
+    }
+
+    fn input(value: impl Hash) -> Vec<u8> {
+        let mut stream = Input::default();
+        value.hash(&mut stream);
+        stream.0
+    }
+
+    fn set(items: &[u8]) -> HashableHashSet<u8> {
+        items.iter().copied().collect()
+    }
+
+    fn map(keys: &[u8]) -> HashableHashMap<u8, u8> {
+        keys.iter().map(|&k| (k, k)).collect()
+    }
+
+    #[test]
+    fn set_hashing_is_order_independent() {
+        assert_eq!(input(set(&[1, 2])), input(set(&[2, 1])));
+    }
+
+    #[test]
+    fn hashing_preserves_set_boundaries() {
+        assert_ne!(input((set(&[1]), set(&[]))), input((set(&[]), set(&[1]))));
+    }
+
+    #[test]
+    fn map_hashing_is_order_independent() {
+        assert_eq!(input(map(&[1, 2])), input(map(&[2, 1])));
+    }
+
+    #[test]
+    fn hashing_preserves_map_boundaries() {
+        assert_ne!(input((map(&[1]), map(&[]))), input((map(&[]), map(&[1]))));
+    }
+
+    #[test]
+    fn hashing_preserves_nested_collection_boundaries() {
+        let nested = |left, right| {
+            let mut map = HashableHashMap::new();
+            map.insert(0, (left, right));
+            map
+        };
+        let single = || [1].into_iter().collect::<HashableHashSet<_>>();
+        assert_ne!(
+            input(nested(single(), HashableHashSet::<i32>::new())),
+            input(nested(HashableHashSet::new(), single()))
+        );
     }
 }
