@@ -27,7 +27,7 @@ pub struct ActorModelState<A: Actor, H = ()> {
 pub struct RandomChoices<Random> {
     /// The map of random choices for an actor.
     ///
-    /// The string key is the key given in [`Actor::choose_random`], and the value vec contains the
+    /// The string key is the key given in [`crate::actor::Out::choose_random`], and the value vec contains the
     /// possible random choices to select from.
     pub map: HashableHashMap<String, Vec<Random>>,
 }
