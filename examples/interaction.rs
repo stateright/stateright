@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 fn main() -> Result<(), pico_args::Error> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = pico_args::Arguments::from_env();
 
     let model = ActorModel::<choice![Client, Counter], (), u8>::new((), 0)
@@ -39,7 +40,7 @@ fn main() -> Result<(), pico_args::Error> {
                     state.actor_states.iter().any(state_filter_success)
                 })
                 .checker()
-                .threads(num_cpus::get())
+                .threads(threads)
                 .target_max_depth(30) // To ensure termination of the checker, since the state space is very loosely bounded.
                 .spawn_bfs()
                 .report(&mut WriteReporter::new(&mut std::io::stdout()));
@@ -53,7 +54,7 @@ fn main() -> Result<(), pico_args::Error> {
                     state.actor_states.iter().any(state_filter_success)
                 })
                 .checker()
-                .threads(num_cpus::get())
+                .threads(threads)
                 .target_max_depth(30); // To ensure termination of the checker, since the state space is very loosely bounded.
 
             checker.serve("0:3000");

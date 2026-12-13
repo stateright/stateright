@@ -148,6 +148,7 @@ fn main() -> Result<(), pico_args::Error> {
 
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = pico_args::Arguments::from_env();
     match args.subcommand()?.as_deref() {
         Some("check") => {
@@ -163,7 +164,7 @@ fn main() -> Result<(), pico_args::Error> {
             }
             .into_model()
             .checker()
-            .threads(num_cpus::get())
+            .threads(threads)
             .spawn_dfs()
             .report(&mut WriteReporter::new(&mut std::io::stdout()));
         }
@@ -185,7 +186,7 @@ fn main() -> Result<(), pico_args::Error> {
             }
             .into_model()
             .checker()
-            .threads(num_cpus::get())
+            .threads(threads)
             .serve(address);
         }
         Some("spawn") => {
