@@ -159,8 +159,8 @@ impl Model for State {
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        for thread_id in 0..self.s.len() {
-            match state.s[thread_id].pc {
+        for (thread_id, thread) in state.s[..self.s.len()].iter().enumerate() {
+            match thread.pc {
                 1 => actions.push(Action::Read(thread_id)),
                 2 => actions.push(Action::Write(thread_id)),
                 _ => {}

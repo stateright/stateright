@@ -556,10 +556,7 @@ where
             ActorModelAction::Drop(env) => Some(format!("DROP: {env:?}")),
             ActorModelAction::Deliver { src, dst: id, msg } => {
                 let index = usize::from(id);
-                let last_actor_state = match last_state.actor_states.get(index) {
-                    None => return None,
-                    Some(last_actor_state) => &**last_actor_state,
-                };
+                let last_actor_state = last_state.actor_states.get(index)?.as_ref();
                 let mut actor_state = Cow::Borrowed(last_actor_state);
                 let mut out = Out::new();
                 self.actors[index].on_msg(id, &mut actor_state, src, msg, &mut out);
@@ -577,10 +574,7 @@ where
             }
             ActorModelAction::Timeout(id, timer) => {
                 let index = usize::from(id);
-                let last_actor_state = match last_state.actor_states.get(index) {
-                    None => return None,
-                    Some(last_actor_state) => &**last_actor_state,
-                };
+                let last_actor_state = last_state.actor_states.get(index)?.as_ref();
                 let mut actor_state = Cow::Borrowed(last_actor_state);
                 let mut out = Out::new();
                 self.actors[index].on_timeout(id, &mut actor_state, &timer, &mut out);
@@ -611,10 +605,7 @@ where
             }
             ActorModelAction::Recover(id) => {
                 let index = usize::from(id);
-                let last_actor_state = match last_state.actor_states.get(index) {
-                    None => return None,
-                    Some(last_actor_state) => &**last_actor_state,
-                };
+                let last_actor_state = last_state.actor_states.get(index)?.as_ref();
                 let mut out = Out::new();
                 let actor_state =
                     self.actors[index].on_start(id, &last_state.actor_storages[index], &mut out);
@@ -633,10 +624,7 @@ where
                 random,
             } => {
                 let index = usize::from(actor);
-                let last_actor_state = match last_state.actor_states.get(index) {
-                    None => return None,
-                    Some(last_actor_state) => &**last_actor_state,
-                };
+                let last_actor_state = last_state.actor_states.get(index)?.as_ref();
                 let mut actor_state = Cow::Borrowed(last_actor_state);
                 let mut out = Out::new();
                 self.actors[index].on_random(actor, &mut actor_state, &random, &mut out);

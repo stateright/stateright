@@ -173,8 +173,7 @@ Available action indices (none of which match): {:?}"#,
             .position(|s| s == init_state)
             .expect("Init state not found in model's init_states");
         result.push(init_index.to_string());
-        for i in 0..self.0.len() - 1 {
-            let (state, action) = &self.0[i];
+        for (state, action) in &self.0[..self.0.len() - 1] {
             if let Some(action) = action {
                 let mut actions = Vec::new();
                 model.actions(state, &mut actions);
