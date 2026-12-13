@@ -1,6 +1,6 @@
 //! Private module for selective re-export.
 
-use std::cmp::{max, Ordering};
+use std::cmp::{Ordering, max};
 use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 

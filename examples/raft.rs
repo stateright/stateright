@@ -1,7 +1,7 @@
+use stateright::Checker;
 use stateright::actor::model_timeout;
 use stateright::actor::{Actor, ActorModel, Id, Network, Out};
 use stateright::report::WriteReporter;
-use stateright::Checker;
 use stateright::{Expectation, Model};
 use std::borrow::Cow;
 use std::cmp::min;

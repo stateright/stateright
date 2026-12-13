@@ -15,8 +15,8 @@ use crate::actor::Id;
 use crate::util::{HashableHashMap, HashableHashSet};
 use crate::{Rewrite, RewritePlan};
 use std::collections::btree_map::Entry;
-use std::collections::{btree_map, hash_map, hash_set};
 use std::collections::{BTreeMap, VecDeque};
+use std::collections::{btree_map, hash_map, hash_set};
 use std::hash::Hash;
 use std::str::FromStr;
 

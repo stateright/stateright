@@ -9,10 +9,10 @@
 
 use serde::{Deserialize, Serialize};
 use stateright::actor::register::{RegisterActor, RegisterMsg, RegisterMsg::*};
-use stateright::actor::{majority, model_peers, Actor, ActorModel, Id, Network, Out};
+use stateright::actor::{Actor, ActorModel, Id, Network, Out, majority, model_peers};
 use stateright::report::WriteReporter;
-use stateright::semantics::register::Register;
 use stateright::semantics::LinearizabilityTester;
+use stateright::semantics::register::Register;
 use stateright::util::{HashableHashMap, HashableHashSet};
 use stateright::{Checker, Expectation, Model};
 use std::borrow::Cow;

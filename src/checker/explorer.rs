@@ -1,7 +1,7 @@
 use crate::*;
 use parking_lot::RwLock;
-use serde::ser::{SerializeStruct, Serializer};
 use serde::Serialize;
+use serde::ser::{SerializeStruct, Serializer};
 use std::collections::VecDeque;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
@@ -112,9 +112,11 @@ where
     let snapshot = Arc::new(RwLock::new(Snapshot(true, None)));
     let snapshot_for_visitor = Arc::clone(&snapshot);
     let snapshot_for_server = Arc::clone(&snapshot);
-    spawn(move || loop {
-        sleep(Duration::from_secs(4));
-        snapshot.write().0 = true;
+    spawn(move || {
+        loop {
+            sleep(Duration::from_secs(4));
+            snapshot.write().0 = true;
+        }
     });
     let checker = checker_builder
         .visitor(snapshot_for_visitor)
@@ -153,37 +155,39 @@ where
     }
 
     let data = Arc::new((snapshot, Arc::clone(&checker)));
-    let web_handle = std::thread::spawn(move || loop {
-        let rq = server.recv().unwrap();
-        let response = match (rq.method(), rq.url()) {
-            (Method::Get, "/") => get_ui_file!("index.htm"),
-            (Method::Get, "/app.css") => get_ui_file!("app.css"),
-            (Method::Get, "/app.js") => get_ui_file!("app.js"),
-            (Method::Get, "/knockout-3.5.0.js") => get_ui_file!("knockout-3.5.0.js"),
-            (Method::Get, "/.status") => {
-                let view = status(Arc::clone(&data));
-                let status_json = serde_json::to_vec(&view).unwrap();
-                Response::from_data(status_json).boxed()
-            }
-            (Method::Post, "/.runtocompletion") => run_to_completion(Arc::clone(&data)),
-            (Method::Get, url) => {
-                if let Some(fingerprints) = url.strip_prefix("/.states") {
-                    match states(fingerprints, Arc::clone(&data)) {
-                        Ok(states) => {
-                            let states_json = serde_json::to_vec(&states).unwrap();
-                            Response::from_data(states_json).boxed()
-                        }
-                        Err(err) => Response::from_string(err)
-                            .with_status_code(StatusCode(404))
-                            .boxed(),
-                    }
-                } else {
-                    Response::empty(StatusCode(404)).boxed()
+    let web_handle = std::thread::spawn(move || {
+        loop {
+            let rq = server.recv().unwrap();
+            let response = match (rq.method(), rq.url()) {
+                (Method::Get, "/") => get_ui_file!("index.htm"),
+                (Method::Get, "/app.css") => get_ui_file!("app.css"),
+                (Method::Get, "/app.js") => get_ui_file!("app.js"),
+                (Method::Get, "/knockout-3.5.0.js") => get_ui_file!("knockout-3.5.0.js"),
+                (Method::Get, "/.status") => {
+                    let view = status(Arc::clone(&data));
+                    let status_json = serde_json::to_vec(&view).unwrap();
+                    Response::from_data(status_json).boxed()
                 }
-            }
-            _ => Response::empty(StatusCode(404)).boxed(),
-        };
-        rq.respond(response).unwrap();
+                (Method::Post, "/.runtocompletion") => run_to_completion(Arc::clone(&data)),
+                (Method::Get, url) => {
+                    if let Some(fingerprints) = url.strip_prefix("/.states") {
+                        match states(fingerprints, Arc::clone(&data)) {
+                            Ok(states) => {
+                                let states_json = serde_json::to_vec(&states).unwrap();
+                                Response::from_data(states_json).boxed()
+                            }
+                            Err(err) => Response::from_string(err)
+                                .with_status_code(StatusCode(404))
+                                .boxed(),
+                        }
+                    } else {
+                        Response::empty(StatusCode(404)).boxed()
+                    }
+                }
+                _ => Response::empty(StatusCode(404)).boxed(),
+            };
+            rq.respond(response).unwrap();
+        }
     });
     web_handle.join().unwrap();
 

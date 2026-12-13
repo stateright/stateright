@@ -1,7 +1,7 @@
 //! Private module for selective re-export. See [`LinearizabilityTester`].
 
 use crate::semantics::{ConsistencyTester, SequentialSpec};
-use std::collections::{btree_map, BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map};
 use std::fmt::Debug;
 
 // This implementation is based on `SequentialConsistencyTester` and will be
@@ -108,8 +108,9 @@ where
             self.is_valid_history = false;
             let (_, op) = occupied_op_entry.get();
             return Err(format!(
-                    "Thread already has an operation in flight. thread_id={:?}, op={:?}, history_by_thread={:?}",
-                    thread_id, op, self.history_by_thread));
+                "Thread already has an operation in flight. thread_id={:?}, op={:?}, history_by_thread={:?}",
+                thread_id, op, self.history_by_thread
+            ));
         };
         let last_completed = self
             .history_by_thread
