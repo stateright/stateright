@@ -603,6 +603,7 @@ fn falsifies<M: Model>(
 ) -> bool
 where
     M::State: PartialEq,
+    M::Action: PartialEq,
 {
     let fairness = model.fairness();
     let next = |s: &M::State| -> Vec<M::Action> {
@@ -618,8 +619,12 @@ where
         rest[j].0 == last.0
             && fairness.iter().all(|f| {
                 path[j..].iter().any(|(s, a)| {
-                    a.as_ref().is_some_and(|a| (f.0)(model, a))
-                        || !next(s).iter().any(|a| (f.0)(model, a))
+                    // Simulated paths also record ignored attempts. Only enabled
+                    // actions can count as taking a step in the fairness class.
+                    let enabled = next(s);
+                    !enabled.iter().any(|a| (f.0)(model, a))
+                        || a.as_ref()
+                            .is_some_and(|a| (f.0)(model, a) && enabled.contains(a))
                 })
             })
     });

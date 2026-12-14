@@ -261,6 +261,9 @@ where
             }
             ebits
         };
+        if !model.within_boundary(&state) {
+            return;
+        }
         'outer: loop {
             if action_path.len() - 1 > current_max_depth {
                 let _ = global_max_depth.compare_exchange(
@@ -283,12 +286,6 @@ where
                 }
             }
 
-            // Skip if outside boundary.
-            if !model.within_boundary(&state) {
-                log::trace!("Found state outside of boundary");
-                break;
-            }
-
             // check that we haven't already seen this state
             let seen = if let Some(representative) = symmetry {
                 generated.insert(fingerprint(&representative(&state)), action_path.len() - 1)
@@ -298,7 +295,10 @@ where
             if let Some(start) = seen {
                 // found a loop, which with symmetry may return to an equivalent state instead
                 log::trace!("Found a loop");
-                loop_start = symmetry.is_none().then_some(start);
+                // A representative alone cannot establish that a cycle is fair.
+                if symmetry.is_none() || !model.fairness().is_empty() {
+                    loop_start = Some(start);
+                }
                 break;
             }
 
@@ -397,6 +397,7 @@ where
                         action_path.push(index);
                         log::trace!("No next state");
                     }
+                    Some(next_state) if !model.within_boundary(&next_state) => continue,
                     Some(next_state) => {
                         action_path.push(index);
                         // now clear the actions for the next round
@@ -408,9 +409,17 @@ where
             }
         }
         // check the eventually properties, on a run that ends in a cycle only if it is fair
-        let path = loop_start.filter(|_| !ebits.is_empty()).map(|_| {
-            Path::from_action_indices(model, VecDeque::from(action_path.clone())).into_vec()
-        });
+        let path = if let Some(start) = loop_start.filter(|_| !ebits.is_empty()) {
+            let path =
+                Path::from_action_indices(model, VecDeque::from(action_path.clone())).into_vec();
+            if path[start].0 != state {
+                // Symmetry cut this run short without closing a concrete cycle.
+                return;
+            }
+            Some(path)
+        } else {
+            None
+        };
         for (i, property) in properties.iter().enumerate() {
             if ebits.contains(i) && path.as_ref().is_none_or(|p| falsifies(model, property, p)) {
                 // Races other threads, but that's fine.
@@ -552,6 +561,110 @@ mod test {
             .spawn_simulation(0, UniformChooser)
             .join()
             .assert_no_discovery("odd");
+    }
+
+    #[test]
+    fn symmetry_does_not_bypass_fairness() {
+        // Identity symmetry must give the same result as no reduction.
+        DGraph::with_property(Property::eventually("done", |_, s| *s == 1))
+            .with_path(vec![0, 0, 1])
+            .with_fairness(|_, a| *a == 1)
+            .checker()
+            .symmetry_fn(|s| *s)
+            .target_state_count(10)
+            .spawn_simulation(0, First)
+            .join()
+            .assert_no_discovery("done");
+    }
+
+    #[test]
+    fn equivalent_states_alone_do_not_establish_a_fair_cycle() {
+        // 0 and 2 are interchangeable. The move to 3 stays enabled at both.
+        DGraph::with_property(Property::eventually("done", |_, s| *s == 3))
+            .with_path(vec![0, 2, 0, 3])
+            .with_path(vec![2, 3])
+            .with_fairness(|_, a| *a == 3)
+            .checker()
+            .symmetry_fn(|s| s % 2)
+            .target_state_count(10)
+            .spawn_simulation(0, First)
+            .join()
+            .assert_no_discovery("done");
+    }
+
+    // From 0, action 0 loops, 1 finishes, 2 leaves the boundary and 3 is ignored.
+    struct FairRun(&'static [u8]);
+
+    impl Model for FairRun {
+        type State = u8;
+        type Action = u8;
+
+        fn init_states(&self) -> Vec<u8> {
+            vec![0]
+        }
+
+        fn actions(&self, s: &u8, actions: &mut Vec<u8>) {
+            if *s == 0 {
+                actions.extend_from_slice(self.0);
+            }
+        }
+
+        fn next_state(&self, _: &u8, a: u8) -> Option<u8> {
+            (a != 3).then_some(a)
+        }
+
+        fn within_boundary(&self, s: &u8) -> bool {
+            *s != 2
+        }
+
+        fn fairness(&self) -> Vec<crate::Fairness<Self>> {
+            vec![crate::Fairness::weak(|_, a| *a == 1 || *a == 3)]
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![Property::eventually("done", |_, s| *s == 1)]
+        }
+    }
+
+    #[test]
+    fn ignored_attempt_does_not_satisfy_fairness() {
+        // First tries 3, then 0. The enabled move to 1 is never taken.
+        FairRun(&[3, 1, 0])
+            .checker()
+            .target_state_count(10)
+            .spawn_simulation(0, First)
+            .join()
+            .assert_no_discovery("done");
+    }
+
+    #[test]
+    fn simulation_only_uses_in_bounds_successors() {
+        FairRun(&[2, 1])
+            .checker()
+            .target_state_count(10)
+            .spawn_simulation(0, First)
+            .join()
+            .assert_no_discovery("done");
+        // No in-bounds successor means the initial state itself is terminal.
+        FairRun(&[2])
+            .checker()
+            .target_state_count(10)
+            .spawn_simulation(0, First)
+            .join()
+            .assert_discovery("done", vec![]);
+    }
+
+    #[test]
+    fn symmetry_preserves_a_concrete_fair_loop() {
+        let path = FairRun(&[0])
+            .checker()
+            .symmetry_fn(|s| *s)
+            .target_state_count(10)
+            .spawn_simulation(0, First)
+            .join()
+            .assert_any_discovery("done");
+        assert_eq!(path.loop_start(), Some(0));
+        assert_eq!(path.into_states(), vec![0, 0]);
     }
 
     #[test]
