@@ -6,7 +6,7 @@
 Correctly implementing distributed algorithms such as the
 [Paxos](https://en.wikipedia.org/wiki/Paxos_%28computer_science%29) and
 [Raft](https://en.wikipedia.org/wiki/Raft_%28computer_science%29) consensus
-protocols is notoriously difficult due to inherent nondetermism such as message
+protocols is notoriously difficult due to inherent nondeterminism such as message
 reordering by network devices. Stateright is a
 [Rust](https://www.rust-lang.org/) actor library that aims to solve this
 problem by providing an embedded [model
@@ -84,9 +84,12 @@ benchmarking the performance impact of changes to the library.
 
 Stateright contains a general purpose model checker offering:
 
-- Invariant checks via "always" properties.
-- Nontriviality checks via "sometimes" properties.
-- Liveness checks via "eventually" properties (experimental/incomplete).
+- Invariant checks via `always` properties.
+- Nontriviality checks via `sometimes` properties.
+- Liveness checks via `eventually` and `leads_to` properties,
+  with support for weak and strong fairness assumptions.
+- Reachability checks via `always_reachable` properties, such as
+  verifying that a system can always be reset.
 - A web browser UI for interactively exploring state space.
 - [Linearizability](https://en.wikipedia.org/wiki/Linearizability)
   and [sequential consistency](https://en.wikipedia.org/wiki/Sequential_consistency)

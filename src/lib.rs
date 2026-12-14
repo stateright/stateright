@@ -244,8 +244,8 @@ pub trait Model: Sized {
         }
     }
 
-    /// Generates the classes of actions that the checker assumes are taken whenever they stay
-    /// enabled, i.e. [`Fairness`], when checking `eventually` properties.
+    /// Returns the weak and strong fairness assumptions used when checking
+    /// [`Property::eventually`] and [`Property::leads_to`] properties.
     fn fairness(&self) -> Vec<Fairness<Self>> {
         Vec::new()
     }
@@ -291,10 +291,9 @@ impl<M: Model> Property<M> {
         }
     }
 
-    /// An invariant that defines a [liveness
-    /// property](https://en.wikipedia.org/wiki/Liveness). The model checker will try to
-    /// discover a counterexample path leading from the initial state through to a
-    /// terminal state or a cycle.
+    /// A [liveness property](https://en.wikipedia.org/wiki/Liveness) requiring `condition`
+    /// to eventually hold. The model checker looks for a path from an initial state to a
+    /// terminal state or a cycle along which `condition` never holds.
     ///
     /// A cycle is only a counterexample if it is fair to each class of [`Model::fairness`]. The
     /// BFS and DFS checkers search for these paths on an additional thread, while the simulation
@@ -365,12 +364,16 @@ impl<M: Model> Clone for Property<M> {
     }
 }
 
-/// A class of actions, such as "the process takes its next step", that a behavior must take if it
-/// keeps them possible: under weak fairness (TLA+'s `WF`) one that stays enabled, and under strong
-/// fairness (`SF`) one that is enabled again and again. An action is enabled when it leads to a state
-/// within the boundary. A cycle is only a counterexample to an `eventually` property if it takes an
-/// action of each class, or for a weak class passes a state where none is enabled, or for a strong
-/// class enables none.
+/// A fairness assumption about a class of actions, such as all the steps
+/// a particular process can take.
+///
+/// An action is enabled if it leads to a state within the model boundary.
+/// A class is enabled if any of its actions is enabled.
+///
+/// - [Weak fairness](Self::weak) (TLA+'s `WF`) requires an action in the class
+///   to eventually be taken if the class remains continuously enabled.
+/// - [Strong fairness](Self::strong) (TLA+'s `SF`) requires actions in the class
+///   to be taken infinitely often if the class is enabled infinitely often.
 pub struct Fairness<M: Model>(fn(&M, &M::Action) -> bool, bool);
 
 impl<M: Model> Fairness<M> {
@@ -385,7 +388,7 @@ impl<M: Model> Fairness<M> {
     }
 }
 
-/// Indicates whether a property is always, eventually, or sometimes true.
+/// Indicates how a property is evaluated.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
 pub enum Expectation {
     /// The property is true for all reachable states.

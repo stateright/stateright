@@ -299,8 +299,8 @@ where
             }
             frames.pop();
             if nodes[u].low == u {
-                // The nodes above `u` on the stack form its strongly connected component, which
-                // has a fair cycle if no fairness class stays enabled in it without being taken.
+                // Extract the strongly connected component rooted at `u` and
+                // search it for a cycle satisfying all fairness assumptions.
                 let component = stack.split_off(stack.iter().rposition(|&n| n == u).unwrap());
                 if let Some(part) = fair_part(&nodes, &component, &strong, fairness.len()) {
                     // Into the fair part of the component, then around it.
@@ -333,10 +333,12 @@ where
     None
 }
 
-/// The nodes of a strongly connected part of `members` with a fair cycle, if any: a cycle on which
-/// no weak class stays enabled without being taken, and each strong class enabled anywhere is taken.
-/// A strong class enabled but never taken rules out the nodes that enable it, so the rest splits into
-/// smaller parts to try.
+/// Finds a strongly connected subset of `members` containing a fair cycle, if one exists.
+///
+/// If a strongly fair action class is enabled somewhere in the component
+/// but no internal transition belongs to that class, a fair cycle must
+/// avoid every state that enables it. Remove those states and search the
+/// remaining components recursively.
 fn fair_part<State>(
     nodes: &[Node<State>],
     members: &[usize],

@@ -667,8 +667,8 @@ where
             && fairness.iter().all(|f| {
                 let cycle = &path[j..];
                 let enabled = |s: &M::State| next(s).iter().any(|a| (f.0)(model, a));
-                // Simulation records ignored attempts too. Only an enabled
-                // action can count as taking a step in either fairness class.
+                // Ignored actions appear in simulation paths but cannot
+                // satisfy weak or strong fairness.
                 cycle.iter().any(|(s, a)| {
                     a.as_ref()
                         .is_some_and(|a| (f.0)(model, a) && next(s).contains(a))
