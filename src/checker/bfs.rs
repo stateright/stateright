@@ -367,6 +367,10 @@ where
         std::mem::take(&mut self.handles)
     }
 
+    fn checks_reachability(&self) -> bool {
+        true
+    }
+
     fn is_done(&self) -> bool {
         (self.job_broker.is_closed() && self.liveness_done.load(Ordering::Relaxed))
             || self.discoveries.len() == self.model.properties().len()

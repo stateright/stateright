@@ -50,6 +50,9 @@ function getProperty(p, done) {
                         throw new Error(`Invalid expectation ${expectation}.`);
                 }
             } else {
+                if (expectation === 'Reachable') {
+                    return 'ℹ️ Not checked (use BFS or DFS): ';
+                }
                 if (!done) {
                     return '🔎 Searching: '
                 }
@@ -61,8 +64,6 @@ function getProperty(p, done) {
                         return '⚠️ Example not found: ';
                     case 'Eventually':
                         return '✅ Liveness holds: ';
-                    case 'Reachable':
-                        return '✅ Reachability holds: ';
                     default:
                         throw new Error(`Invalid expectation ${expectation}.`);
                 }
@@ -113,7 +114,7 @@ function getPropertyForState(p, path) {
                 case 'Eventually':
                     return ['✅', ' Liveness holds: '];
                 case 'Reachable':
-                    return ['✅', ' Reachability holds: '];
+                    return ['ℹ️', ' Not checked (use BFS or DFS): '];
                 default:
                     throw new Error(`Invalid expectation ${expectation}.`);
             }

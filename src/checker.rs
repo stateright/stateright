@@ -349,6 +349,12 @@ pub trait Checker<M: Model> {
     /// have been visited.
     fn is_done(&self) -> bool;
 
+    /// Whether this checker supports [`Property::always_reachable`].
+    /// Defaults to `false` so that checkers must explicitly opt in.
+    fn checks_reachability(&self) -> bool {
+        false
+    }
+
     /// Looks up a discovery by property name. Panics if the property does not exist.
     fn discovery(&self, name: &'static str) -> Option<Path<M::State, M::Action>>
     where
@@ -475,8 +481,11 @@ pub trait Checker<M: Model> {
         }
     }
 
-    /// A helper that verifies examples exist for all `sometimes` properties and no counterexamples
-    /// exist for any `always`/`eventually` properties.
+    /// Verifies that examples exist for all `sometimes` properties and that no
+    /// counterexamples exist for the remaining properties.
+    ///
+    /// Panics if the model declares an `always_reachable` property that this
+    /// checker does not support.
     fn assert_properties(&self)
     where
         M::Action: Debug + Clone + PartialEq,
@@ -510,12 +519,23 @@ pub trait Checker<M: Model> {
         panic!("Discovery for \"{name}\" not found.");
     }
 
-    /// Panics if a particular discovery is found.
+    /// Panics if a discovery is found or if this checker does not support
+    /// the specified property.
     fn assert_no_discovery(&self, name: &'static str)
     where
         M::Action: Debug + Clone + PartialEq,
         M::State: Debug + Clone + PartialEq,
     {
+        if !self.checks_reachability() {
+            assert!(
+                !self
+                    .model()
+                    .properties()
+                    .iter()
+                    .any(|p| p.name == name && p.expectation == Expectation::Reachable),
+                "Cannot verify {name:?}: always_reachable requires BFS or DFS"
+            );
+        }
         if let Some(found) = self.discovery(name) {
             panic!(
                 "Unexpected \"{}\" {} {}Last state: {:?}\n",
@@ -1015,6 +1035,41 @@ mod test_reachable_property_checker {
 
     fn zero_reachable() -> Property<DGraph> {
         Property::always_reachable("zero", |_, s| *s == 0)
+    }
+
+    fn zero_becomes_unreachable() -> DGraph {
+        DGraph::with_property(zero_reachable()).with_path(vec![0, 1])
+    }
+
+    #[test]
+    fn both_exhaustive_checkers_detect_that_zero_becomes_unreachable() {
+        let bfs = zero_becomes_unreachable().checker().spawn_bfs().join();
+        let dfs = zero_becomes_unreachable().checker().spawn_dfs().join();
+        assert!(bfs.checks_reachability() && dfs.checks_reachability());
+        bfs.assert_discovery("zero", vec![1]);
+        dfs.assert_discovery("zero", vec![1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "always_reachable requires BFS or DFS")]
+    fn simulation_cannot_assert_skipped_reachability() {
+        zero_becomes_unreachable()
+            .checker()
+            .target_state_count(4)
+            .spawn_simulation(0, crate::UniformChooser)
+            .join()
+            .assert_properties();
+    }
+
+    #[test]
+    #[should_panic(expected = "always_reachable requires BFS or DFS")]
+    fn on_demand_cannot_assert_skipped_reachability() {
+        let checker = zero_becomes_unreachable().checker().spawn_on_demand();
+        checker.run_to_completion();
+        while !checker.is_done() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        checker.assert_no_discovery("zero");
     }
 
     #[test]
