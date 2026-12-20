@@ -17,9 +17,13 @@
 //! checks that finish before the first progress update.
 //!
 //! ```
-//! # use stateright::{DfsChecker, report::WriteReporter};
+//! # use stateright::{DfsChecker, Specification, report::WriteReporter};
 //! # let model = ();
-//! DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
+//! DfsChecker::parallel().check_with_reporter(
+//!     &model,
+//!     &Specification::new(&[]),
+//!     WriteReporter::stdout(),
+//! );
 //! ```
 //!
 //! This closure requests cancellation when it sees a discovery. Closures
@@ -30,13 +34,17 @@
 //! # let model = ();
 //! use std::ops::ControlFlow;
 //!
-//! let report = DfsChecker::parallel().check_with_reporter(&model, |p: &Progress<'_, _>| {
-//!     if p.discoveries().is_empty() {
-//!         ControlFlow::Continue(())
-//!     } else {
-//!         ControlFlow::Break(())
-//!     }
-//! });
+//! let report = DfsChecker::parallel().check_with_reporter(
+//!     &model,
+//!     &Specification::new(&[Property::sometimes("goal", &|_| true)]),
+//!     |p: &Progress<'_, _>| {
+//!         if p.discoveries().is_empty() {
+//!             ControlFlow::Continue(())
+//!         } else {
+//!             ControlFlow::Break(())
+//!         }
+//!     },
+//! );
 //! println!("Explored {} states", report.state_count());
 //! ```
 
@@ -128,7 +136,7 @@ where
             "{status}. states={count}, unique={unique}, depth={depth}, sec={}",
             r.duration().as_secs()
         );
-        for p in r.properties() {
+        for p in r.specification().properties {
             if let Some(path) = r.discoveries().get(p.name) {
                 let _ = write!(
                     self.writer,
@@ -147,17 +155,14 @@ where
 mod test {
     use super::*;
     use crate::test_util::Chain;
-    use crate::{BfsChecker, DfsChecker, Path, Property, Simulator, UniformChooser};
+    use crate::{BfsChecker, DfsChecker, Path, Simulator, Specification, UniformChooser};
     use std::panic::{catch_unwind, panic_any};
     use std::sync::{Arc, Barrier};
     use std::thread;
 
     #[test]
     fn progress_closure_is_not_called_again_after_cancellation() {
-        let model = Chain {
-            limit: &usize::MAX,
-            properties: vec![Property::always("safe", |_, _| true)],
-        };
+        let model = Chain { limit: &usize::MAX };
         let caller = thread::current().id();
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut stop = |progress: &Progress<'_, Chain<'static>>| {
@@ -166,24 +171,28 @@ mod test {
             calls.set(calls.get() + 1);
             ControlFlow::Break(())
         };
-        let report = DfsChecker::default()
-            .threads(2)
-            .check_with_reporter(&model, &mut stop);
+        let report = DfsChecker::default().threads(2).check_with_reporter(
+            &model,
+            &Specification::new(&[]),
+            &mut stop,
+        );
         assert!(report.was_cancelled());
         assert_eq!(calls.get(), 1);
-        assert!(catch_unwind(|| report.assert_properties()).is_err());
-        let report =
-            Simulator::default().check_with_reporter(&model, 42, UniformChooser, &mut stop);
+        assert!(catch_unwind(std::panic::AssertUnwindSafe(|| report.assert_properties())).is_err());
+        let report = Simulator::default().check_with_reporter(
+            &model,
+            &Specification::new(&[]),
+            42,
+            UniformChooser,
+            &mut stop,
+        );
         assert!(report.was_cancelled());
         assert_eq!(calls.get(), 2);
     }
 
     #[test]
     fn reporter_panic_stops_workers_and_preserves_panic_payload() {
-        let model = Chain {
-            limit: &usize::MAX,
-            properties: vec![Property::always("safe", |_, _| true)],
-        };
+        let model = Chain { limit: &usize::MAX };
         let ready = Arc::new(Barrier::new(2));
         let result = catch_unwind(|| {
             let worker = Arc::clone(&ready);
@@ -194,7 +203,10 @@ mod test {
                         worker.wait();
                     }
                 })
-                .check_with_reporter(&model, &mut |_: &Progress<'_, Chain<'static>>| {
+                .check_with_reporter(&model, &Specification::new(&[]), &mut |_: &Progress<
+                    '_,
+                    Chain<'static>,
+                >| {
                     ready.wait();
                     panic_any(29_u32)
                 });
@@ -241,10 +253,7 @@ mod test {
         }
 
         let limit = usize::MAX;
-        let model = Chain {
-            limit: &limit,
-            properties: vec![],
-        };
+        let model = Chain { limit: &limit };
         let report = run_with_reporter(|reporter| {
             assert_eq!(
                 ProgressReporter::interval(&reporter),
@@ -252,7 +261,7 @@ mod test {
             );
             DfsChecker::default()
                 .timeout(Duration::from_secs(5))
-                .check_with_reporter(&model, reporter)
+                .check_with_reporter(&model, &Specification::new(&[]), reporter)
         });
         assert!(std::ptr::eq(report.model(), &model));
         assert!(report.was_cancelled());

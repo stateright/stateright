@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use choice::{Choice, choice};
 use stateright::actor::{Actor, ActorModel, Id, Out, model_timeout};
-use stateright::{BfsChecker, Expectation, Model, report::WriteReporter};
+use stateright::{BfsChecker, Model, Property, Specification, report::WriteReporter};
 
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -14,10 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use std::sync::Arc;
 
+type InteractionModel = ActorModel<choice![Client, Counter], (), u8>;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = pico_args::Arguments::from_env();
 
-    let model = ActorModel::<choice![Client, Counter], (), u8>::new((), 0)
+    let model = InteractionModel::new((), 0)
         .actor(Choice::new(Client {
             threshold: 3,
             counter_addr: 1.into(),
@@ -34,12 +36,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.subcommand()?.as_deref() {
         Some("check") => {
-            let model = model.property(Expectation::Eventually, "success", |_, state| {
-                state.actor_states.iter().any(state_filter_success)
-            });
             let report = BfsChecker::parallel()
                 .target_max_depth(30) // To ensure termination of the checker, since the state space is very loosely bounded.
-                .check_with_reporter(&model, WriteReporter::stdout());
+                .check_with_reporter(
+                    &model,
+                    &Specification::new(&[Property::eventually("success", &|state| {
+                        state.actor_states.iter().any(state_filter_success)
+                    })]),
+                    WriteReporter::stdout(),
+                );
 
             report.assert_properties();
         }

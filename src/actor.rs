@@ -58,11 +58,11 @@
 //! // actor timestamp to reach a specified maximum.
 //! let model = ActorModel::new((), ())
 //!     .actor(LogicalClockActor { bootstrap_to_id: None})
-//!     .actor(LogicalClockActor { bootstrap_to_id: Some(Id::from(0)) })
-//!     .property(Expectation::Always, "less than max", |_, state| {
-//!         state.actor_states.iter().all(|s| s.0 < 3)
-//!     });
-//! let report = model.check();
+//!     .actor(LogicalClockActor { bootstrap_to_id: Some(Id::from(0)) });
+//! let properties = [Property::always("less than max", &|state: &ActorModelState<LogicalClockActor>| {
+//!     state.actor_states.iter().all(|s| s.0 < 3)
+//! })];
+//! let report = model.check(&Specification::new(&properties));
 //! report.assert_discovery("less than max", vec![
 //!     ActorModelAction::Deliver {
 //!         src: Id::from(1),
@@ -670,13 +670,13 @@ mod test {
 
     #[test]
     fn vec_can_serve_as_actor() {
-        use crate::{BfsChecker, Expectation, StateRecorder};
+        use crate::{BfsChecker, Specification, StateRecorder};
         let (recorder, accessor) = StateRecorder::new_with_accessor();
         BfsChecker::default().visitor(recorder).check(
             &ActorModel::new((), ())
                 .actor(vec![(1.into(), 'A'), (1.into(), 'B')])
-                .actor(vec![(0.into(), 'C'), (0.into(), 'D')])
-                .property(Expectation::Always, "", |_, _| true),
+                .actor(vec![(0.into(), 'C'), (0.into(), 'D')]),
+            &Specification::new(&[]),
         );
         let mut messages_by_state: Vec<_> = accessor()
             .into_iter()

@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
-use stateright::actor::model_timeout;
-use stateright::actor::{Actor, ActorModel, Id, Network, Out, model_peers};
+use stateright::actor::{Actor, ActorModel, Id, Network, Out, model_peers, model_timeout};
 use stateright::report::WriteReporter;
-use stateright::{DfsChecker, Model};
+use stateright::{DfsChecker, Model, Specification};
 use std::borrow::Cow;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -107,14 +106,15 @@ struct PingerModelCfg {
     network: Network<<PingerActor as Actor>::Msg>,
 }
 
+type PingerModel = ActorModel<PingerActor, PingerModelCfg, ()>;
+
 impl PingerModelCfg {
-    fn into_model(self) -> ActorModel<PingerActor, Self, ()> {
+    fn into_model(self) -> PingerModel {
         ActorModel::new(self.clone(), ())
             .actors((0..self.server_count).map(|i| PingerActor {
                 peer_ids: model_peers(i, self.server_count),
             }))
             .init_network(self.network)
-            .property(stateright::Expectation::Always, "true", |_, _| true)
     }
 }
 
@@ -133,7 +133,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network,
             }
             .into_model();
-            DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
+            DfsChecker::parallel().check_with_reporter(
+                &model,
+                &Specification::new(&[]),
+                WriteReporter::stdout(),
+            );
         }
         Some("explore") => {
             let address = args

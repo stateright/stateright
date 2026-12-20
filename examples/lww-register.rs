@@ -2,10 +2,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 use stateright::{
-    DfsChecker, Model,
-    actor::{Actor, ActorModel, Id, spawn},
+    DfsChecker, Model, Property, Specification,
+    actor::{Actor, ActorModel, Id, Network, spawn},
     report::WriteReporter,
-    util::HashableHashMap,
 };
 
 /// A Last Write Wins (LWW) register, implemented as a state-based CRDT.
@@ -150,37 +149,32 @@ impl Actor for LwwActor {
     }
 }
 
-fn build_model(num_actors: usize) -> ActorModel<LwwActor> {
+type LwwModel = ActorModel<LwwActor>;
+
+fn build_model(num_actors: usize) -> LwwModel {
     let nodes: Vec<_> = (0..num_actors).map(Id::from).collect();
-    let mut model = ActorModel::new((), ());
-    for _ in 0..num_actors {
-        model = model.actor(LwwActor {
+    ActorModel::new((), ())
+        .init_network(Network::new_unordered_nonduplicating([]))
+        .actors((0..num_actors).map(|_| LwwActor {
             peers: nodes.clone(),
-        });
-    }
-    model
-        .init_network(stateright::actor::Network::UnorderedNonDuplicating(
-            HashableHashMap::new(),
-        ))
-        .property(
-            stateright::Expectation::Always,
-            "eventually consistent",
-            |_, state| {
-                // CRDT's "eventual consistency" means the states should be consistent if there are
-                // no more messages on the network. Unlike `Expectation::Eventually`, it doesn't
-                // count if the condition was transiently satisfied before reaching the terminal
-                // state.
-                if state.network.len() == 0 {
-                    let mut peekable_iter = state.actor_states.iter().peekable();
-                    while let (Some(s1), Some(s2)) = (peekable_iter.next(), peekable_iter.peek()) {
-                        if s1.register != s2.register {
-                            return false;
-                        }
-                    }
+        }))
+}
+
+fn properties() -> [Property<'static, <LwwModel as Model>::State>; 1] {
+    [Property::always("eventually consistent", &|state| {
+        // Once the network is empty, all replicas must agree.
+        // An `eventually` property would also accept transient agreement
+        // followed by divergence.
+        if state.network.len() == 0 {
+            let mut peekable_iter = state.actor_states.iter().peekable();
+            while let (Some(s1), Some(s2)) = (peekable_iter.next(), peekable_iter.peek()) {
+                if s1.register != s2.register {
+                    return false;
                 }
-                true
-            },
-        )
+            }
+        }
+        true
+    })]
 }
 
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -192,7 +186,11 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             let model = build_model(client_count);
             DfsChecker::default()
                 .target_max_depth(depth)
-                .check_with_reporter(&model, WriteReporter::stdout());
+                .check_with_reporter(
+                    &model,
+                    &Specification::new(&properties()),
+                    WriteReporter::stdout(),
+                );
         }
         Some("explore") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);

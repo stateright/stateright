@@ -53,7 +53,9 @@ use stateright::report::WriteReporter;
 use stateright::semantics::LinearizabilityTester;
 use stateright::semantics::register::Register;
 use stateright::util::{HashableHashMap, HashableHashSet};
-use stateright::{BfsChecker, DfsChecker, Expectation, Model, Simulator, UniformChooser};
+use stateright::{
+    BfsChecker, DfsChecker, Model, Property, Simulator, Specification, UniformChooser,
+};
 use std::borrow::Cow;
 use std::time::Duration;
 
@@ -266,11 +268,14 @@ struct PaxosModelCfg {
     network: Network<<PaxosActor as Actor>::Msg>,
 }
 
+type PaxosModel = ActorModel<
+    RegisterActor<PaxosActor>,
+    PaxosModelCfg,
+    LinearizabilityTester<Id, Register<Value>>,
+>;
+
 impl PaxosModelCfg {
-    fn into_model(
-        self,
-    ) -> ActorModel<RegisterActor<PaxosActor>, Self, LinearizabilityTester<Id, Register<Value>>>
-    {
+    fn into_model(self) -> PaxosModel {
         ActorModel::new(
             self.clone(),
             LinearizabilityTester::new(Register(Value::default())),
@@ -285,10 +290,17 @@ impl PaxosModelCfg {
             server_count: self.server_count,
         }))
         .init_network(self.network)
-        .property(Expectation::Always, "linearizable", |_, state| {
+        .record_msg_in(RegisterMsg::record_returns)
+        .record_msg_out(RegisterMsg::record_invocations)
+    }
+}
+
+fn properties() -> [Property<'static, <PaxosModel as Model>::State>; 2] {
+    [
+        Property::always("linearizable", &|state| {
             state.history.serialized_history().is_some()
-        })
-        .property(Expectation::Sometimes, "value chosen", |_, state| {
+        }),
+        Property::sometimes("value chosen", &|state| {
             for env in state.network.iter_deliverable() {
                 if let RegisterMsg::GetOk(_req_id, value) = env.msg {
                     if *value != Value::default() {
@@ -297,10 +309,8 @@ impl PaxosModelCfg {
                 }
             }
             false
-        })
-        .record_msg_in(RegisterMsg::record_returns)
-        .record_msg_out(RegisterMsg::record_invocations)
-    }
+        }),
+    ]
 }
 
 #[cfg(test)]
@@ -315,7 +325,7 @@ fn can_model_paxos() {
         network: Network::new_unordered_nonduplicating([]),
     }
     .into_model();
-    let report = model.check();
+    let report = model.check(&Specification::new(&properties()));
     report.assert_properties();
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
@@ -337,7 +347,7 @@ fn can_model_paxos() {
         network: Network::new_unordered_nonduplicating([]),
     }
     .into_model();
-    let report = DfsChecker::default().check(&model);
+    let report = DfsChecker::default().check(&model, &Specification::new(&properties()));
     report.assert_properties();
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
@@ -373,7 +383,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network,
             }
             .into_model();
-            BfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
+            BfsChecker::parallel().check_with_reporter(
+                &model,
+                &Specification::new(&properties()),
+                WriteReporter::stdout(),
+            );
         }
         Some("check-dfs") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);
@@ -387,7 +401,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network,
             }
             .into_model();
-            DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
+            DfsChecker::parallel().check_with_reporter(
+                &model,
+                &Specification::new(&properties()),
+                WriteReporter::stdout(),
+            );
         }
         Some("check-simulation") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);
@@ -403,7 +421,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into_model();
             Simulator::parallel()
                 .timeout(Duration::from_secs(10))
-                .check_with_reporter(&model, 0, UniformChooser, WriteReporter::stdout());
+                .check_with_reporter(
+                    &model,
+                    &Specification::new(&properties()),
+                    0,
+                    UniformChooser,
+                    WriteReporter::stdout(),
+                );
         }
         Some("explore") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);

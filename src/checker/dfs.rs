@@ -14,9 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 // While this file is currently quite similar to bfs.rs, a refactoring to lift shared
 // behavior is being postponed until DPOR is implemented.
 
-pub(crate) struct DfsRun<'s, M: Model> {
-    context: Arc<CheckContext<'s, M>>,
-
+pub(crate) struct DfsRun {
     state_count: Arc<AtomicUsize>,
     max_depth: Arc<AtomicUsize>,
     generated: Arc<DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>>,
@@ -24,18 +22,15 @@ pub(crate) struct DfsRun<'s, M: Model> {
 }
 type Job<State> = (State, Vec<usize>, NonZeroUsize);
 
-impl<'s, M> DfsRun<'s, M>
-where
-    M: Model + Send + Sync + 's,
-    M::State: Hash + Send + 's,
-{
-    pub(crate) fn spawn(
+impl DfsRun {
+    pub(crate) fn spawn<'s, M>(
         workers: &mut super::WorkerGroup<'_, 's>,
         options: &super::Options<M>,
-        context: Arc<CheckContext<'s, M>>,
+        context: &'s CheckContext<'_, '_, M>,
     ) -> Self
     where
-        M::State: Clone + PartialEq,
+        M: Model + Send + Sync + 's,
+        M::State: Hash + Send + Clone + PartialEq + 's,
         M::Action: Clone + PartialEq,
     {
         let model = context.model;
@@ -75,7 +70,7 @@ where
         job_broker.push(pending);
         liveness::spawn(
             workers,
-            Arc::clone(&context),
+            context,
             Arc::clone(&discoveries),
             Arc::clone(&finish_when),
             target_state_count,
@@ -85,7 +80,6 @@ where
         // Dropping any broker closes the queue. Give the original to the
         // last worker so returning from spawn cannot close it prematurely.
         for (t, mut job_broker) in std::iter::repeat_n(job_broker, thread_count).enumerate() {
-            let context = Arc::clone(&context);
             let visitor = visitor.clone();
             let finish_when = Arc::clone(&finish_when);
 
@@ -97,7 +91,7 @@ where
                 log::debug!("{t}: Thread started.");
                 let mut pending = VecDeque::new();
                 loop {
-                    if context.stopped() {
+                    if context.shutdown.stopped() {
                         return;
                     }
                     // Step 1: Do work.
@@ -117,7 +111,7 @@ where
                         };
                     }
                     Self::check_block(
-                        &context,
+                        context,
                         &state_count,
                         &generated,
                         &mut pending,
@@ -128,10 +122,10 @@ where
                         &max_depth,
                         symmetry,
                     );
-                    if !context.properties.is_empty()
+                    if !context.spec.properties.is_empty()
                         && finish_when.matches(
                             &discoveries.iter().map(|r| *r.key()).collect(),
-                            &context.properties,
+                            context.spec.properties,
                         )
                     {
                         log::debug!(
@@ -160,7 +154,6 @@ where
             });
         }
         DfsRun {
-            context,
             state_count,
             max_depth,
             generated,
@@ -170,8 +163,8 @@ where
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::type_complexity)]
-    fn check_block(
-        context: &CheckContext<'_, M>,
+    fn check_block<M: Model>(
+        context: &CheckContext<'_, '_, M>,
         state_count: &AtomicUsize,
         generated: &DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>,
         pending: &mut VecDeque<Job<M::State>>,
@@ -182,16 +175,16 @@ where
         global_max_depth: &AtomicUsize,
         symmetry: Option<fn(&M::State) -> M::State>,
     ) where
-        M::State: Clone + PartialEq,
+        M::State: Hash + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
         let model = context.model;
-        let properties = &context.properties;
+        let properties = context.spec.properties;
 
         let mut current_max_depth = global_max_depth.load(Ordering::Relaxed);
         let mut actions = Vec::new();
         loop {
-            if context.stopped() || max_count == 0 {
+            if context.shutdown.stopped() || max_count == 0 {
                 return;
             }
             max_count -= 1;
@@ -233,7 +226,7 @@ where
                         condition: always,
                         ..
                     } => {
-                        if !always(model, &state) {
+                        if !always(&state) {
                             discoveries
                                 .entry(property.name)
                                 .or_insert_with(|| (action_indices.clone(), None));
@@ -246,7 +239,7 @@ where
                         condition: sometimes,
                         ..
                     } => {
-                        if sometimes(model, &state) {
+                        if sometimes(&state) {
                             discoveries
                                 .entry(property.name)
                                 .or_insert_with(|| (action_indices.clone(), None));
@@ -315,15 +308,7 @@ where
     }
 }
 
-impl<M> Run<M> for DfsRun<'_, M>
-where
-    M: Model,
-    M::State: Hash,
-{
-    fn model(&self) -> &M {
-        self.context.model
-    }
-
+impl Run for DfsRun {
     fn state_count(&self) -> usize {
         self.state_count.load(Ordering::Relaxed)
     }
@@ -349,7 +334,6 @@ where
 mod test {
     use super::*;
     use crate::test_util::linear_equation_solver::*;
-    use crate::test_util::panicker::Panicker;
     use crate::*;
 
     #[test]
@@ -357,7 +341,7 @@ mod test {
         let (recorder, accessor) = StateRecorder::new_with_accessor();
         DfsChecker::default()
             .visitor(recorder)
-            .check(&LinearEquation { a: 2, b: 10, c: 14 });
+            .check(&Grid, &Specification::new(&[solvable::<2, 10, 14>()]));
         assert_eq!(
             accessor(),
             vec![
@@ -396,16 +380,16 @@ mod test {
     #[cfg(not(debug_assertions))] // too slow for debug build
     #[test]
     fn can_complete_by_enumerating_all_states() {
-        let model = LinearEquation { a: 2, b: 4, c: 7 };
-        let report = DfsChecker::default().check(&model);
+        let report =
+            DfsChecker::default().check(&Grid, &Specification::new(&[solvable::<2, 4, 7>()]));
         report.assert_no_discovery("solvable");
         assert_eq!(report.unique_state_count(), 256 * 256);
     }
 
     #[test]
     fn can_complete_by_eliminating_properties() {
-        let model = LinearEquation { a: 2, b: 10, c: 14 };
-        let report = DfsChecker::default().check(&model);
+        let report =
+            DfsChecker::default().check(&Grid, &Specification::new(&[solvable::<2, 10, 14>()]));
         report.assert_properties();
         assert_eq!(report.unique_state_count(), 55);
 
@@ -476,14 +460,6 @@ mod test {
                 }
                 Some(state)
             }
-            fn properties(&self) -> Vec<Property<Self>> {
-                vec![
-                    Property::<Self>::always("visit all states", |_, _| true),
-                    Property::<Self>::sometimes("a process pauses", |_, s| {
-                        s.0[0] == ProcState::Paused || s.0[1] == ProcState::Paused
-                    }),
-                ]
-            }
         }
         impl Representative for SysState {
             fn representative(&self) -> Self {
@@ -497,10 +473,17 @@ mod test {
             }
         }
 
+        let properties = [
+            Property::always("visit all states", &|_: &SysState| true),
+            Property::sometimes("a process pauses", &|s: &SysState| {
+                s.0[0] == ProcState::Paused || s.0[1] == ProcState::Paused
+            }),
+        ];
+        let spec = Specification::new(&properties);
         // 9 states without symmetry reduction.
-        let report = DfsChecker::default().check(&Sys);
+        let report = DfsChecker::default().check(&Sys, &spec);
         assert_eq!(report.unique_state_count(), 9);
-        let report = Sys.check();
+        let report = BfsChecker::default().check(&Sys, &spec);
         assert_eq!(report.unique_state_count(), 9);
 
         // 6 states with symmetry reduction. `PathRecorder` panics upon encountering an invalid
@@ -509,15 +492,16 @@ mod test {
         let report = DfsChecker::default()
             .symmetry()
             .visitor(visitor)
-            .check(&Sys);
+            .check(&Sys, &spec);
         assert_eq!(report.unique_state_count(), 6);
     }
 
-    // test that the checker shuts down all threads properly after a checker thread encounters a
-    // panic in the model execution.
     #[test]
     #[should_panic(expected = "reached panic state")]
-    fn handles_panics_gracefully() {
-        DfsChecker::default().threads(2).check(&Panicker);
+    fn propagates_model_panics_to_the_caller() {
+        DfsChecker::default().threads(2).check(
+            &crate::test_util::panicker::Panicker,
+            &Specification::new(&[]),
+        );
     }
 }

@@ -1,7 +1,6 @@
-use stateright::actor::model_timeout;
-use stateright::actor::{Actor, ActorModel, Id, Network, Out};
+use stateright::actor::{Actor, ActorModel, Id, Network, Out, model_timeout};
 use stateright::report::WriteReporter;
-use stateright::{BfsChecker, Expectation, Model};
+use stateright::{BfsChecker, Model, Property, Specification};
 use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::{BTreeSet, HashSet};
@@ -428,8 +427,10 @@ pub struct RaftModelCfg {
     pub network: Network<<RaftActor as Actor>::Msg>,
 }
 
+type RaftModel = ActorModel<RaftActor, RaftModelCfg>;
+
 impl RaftModelCfg {
-    pub fn into_model(self) -> ActorModel<RaftActor, Self> {
+    pub fn into_model(self) -> RaftModel {
         let peers: Vec<usize> = (0..self.server_count).collect();
         ActorModel::new(self.clone(), ())
             .max_crashes((self.server_count - 1) / 2)
@@ -437,58 +438,63 @@ impl RaftModelCfg {
                 peer_ids: peers.clone(),
             }))
             .init_network(self.network)
-            .property(Expectation::Sometimes, "Election Liveness", |_, state| {
-                state
-                    .actor_states
-                    .iter()
-                    .any(|s| s.current_role == Role::Leader)
-            })
-            .property(Expectation::Sometimes, "Log Liveness", |_, state| {
-                state.actor_states.iter().any(|s| s.commit_length > 0)
-            })
-            .property(Expectation::Always, "Election Safety", |_, state| {
-                // at most one leader can be elected in a given term
+    }
+}
 
-                let mut leaders_term = HashSet::new();
+fn properties() -> [Property<'static, <RaftModel as Model>::State>; 4] {
+    [
+        Property::sometimes("Election Liveness", &|state| {
+            state
+                .actor_states
+                .iter()
+                .any(|s| s.current_role == Role::Leader)
+        }),
+        Property::sometimes("Log Liveness", &|state| {
+            state.actor_states.iter().any(|s| s.commit_length > 0)
+        }),
+        Property::always("Election Safety", &|state| {
+            // at most one leader can be elected in a given term
+
+            let mut leaders_term = HashSet::new();
+            for s in &state.actor_states {
+                if s.current_role == Role::Leader && !leaders_term.insert(s.current_term) {
+                    return false;
+                }
+            }
+            true
+        }),
+        Property::always("State Machine Safety", &|state| {
+            // if a server has applied a log entry at a given index to its state machine, no other server will
+            // ever apply a different log entry for the same index.
+
+            let mut max_commit_length = 0;
+            let mut max_commit_length_actor_id = 0;
+            for (i, s) in state.actor_states.iter().enumerate() {
+                if s.delivered_messages.len() > max_commit_length {
+                    max_commit_length = s.delivered_messages.len();
+                    max_commit_length_actor_id = i;
+                }
+            }
+            if max_commit_length == 0 {
+                return true;
+            }
+
+            for i in 0..max_commit_length {
+                let ref_log = state.actor_states[max_commit_length_actor_id]
+                    .delivered_messages
+                    .get(i)
+                    .unwrap();
                 for s in &state.actor_states {
-                    if s.current_role == Role::Leader && !leaders_term.insert(s.current_term) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .property(Expectation::Always, "State Machine Safety", |_, state| {
-                // if a server has applied a log entry at a given index to its state machine, no other server will
-                // ever apply a different log entry for the same index.
-
-                let mut max_commit_length = 0;
-                let mut max_commit_length_actor_id = 0;
-                for (i, s) in state.actor_states.iter().enumerate() {
-                    if s.delivered_messages.len() > max_commit_length {
-                        max_commit_length = s.delivered_messages.len();
-                        max_commit_length_actor_id = i;
-                    }
-                }
-                if max_commit_length == 0 {
-                    return true;
-                }
-
-                for i in 0..max_commit_length {
-                    let ref_log = state.actor_states[max_commit_length_actor_id]
-                        .delivered_messages
-                        .get(i)
-                        .unwrap();
-                    for s in &state.actor_states {
-                        if let Some(log) = s.delivered_messages.get(i) {
-                            if log != ref_log {
-                                return false;
-                            }
+                    if let Some(log) = s.delivered_messages.get(i) {
+                        if log != ref_log {
+                            return false;
                         }
                     }
                 }
-                true
-            })
-    }
+            }
+            true
+        }),
+    ]
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -510,7 +516,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into_model();
             BfsChecker::parallel()
                 .target_max_depth(depth)
-                .check_with_reporter(&model, WriteReporter::stdout());
+                .check_with_reporter(
+                    &model,
+                    &Specification::new(&properties()),
+                    WriteReporter::stdout(),
+                );
         }
         Some("explore") => {
             let server_count = args.opt_free_from_str()?.unwrap_or(3);
@@ -549,7 +559,9 @@ fn visits_expected_number_of_unique_states() {
         network: Network::new_unordered_duplicating([]),
     }
     .into_model();
-    let report = BfsChecker::default().target_max_depth(7).check(&model);
+    let report = BfsChecker::default()
+        .target_max_depth(7)
+        .check(&model, &Specification::new(&properties()));
 
     assert_eq!(report.unique_state_count(), 1_360);
 }

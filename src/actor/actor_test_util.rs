@@ -3,7 +3,7 @@
 /// A pair of actors that send messages and increment message counters.
 pub mod ping_pong {
     use crate::actor::*;
-    use crate::*;
+    use std::borrow::Cow;
 
     pub struct PingPongActor {
         serve_to: Option<Id>,
@@ -91,42 +91,12 @@ pub mod ping_pong {
                         .iter()
                         .all(|count| **count <= cfg.max_nat)
                 })
-                .property(Expectation::Always, "delta within 1", |_, state| {
-                    let max = state.actor_states.iter().max().unwrap();
-                    let min = state.actor_states.iter().min().unwrap();
-                    **max - **min <= 1
-                })
-                .property(Expectation::Sometimes, "can reach max", |model, state| {
-                    state
-                        .actor_states
-                        .iter()
-                        .any(|count| **count == model.cfg.max_nat)
-                })
-                .property(Expectation::Eventually, "must reach max", |model, state| {
-                    state
-                        .actor_states
-                        .iter()
-                        .any(|count| **count == model.cfg.max_nat)
-                })
-                .property(
-                    Expectation::Eventually,
-                    "must exceed max",
-                    |model, state| {
-                        // this one is falsifiable due to the boundary
-                        state
-                            .actor_states
-                            .iter()
-                            .any(|count| **count == model.cfg.max_nat + 1)
-                    },
-                )
-                .property(Expectation::Always, "#in <= #out", |_, state| {
-                    let (msg_in_count, msg_out_count) = state.history;
-                    msg_in_count <= msg_out_count
-                })
-                .property(Expectation::Eventually, "#out <= #in + 1", |_, state| {
-                    let (msg_in_count, msg_out_count) = state.history;
-                    msg_out_count <= msg_in_count + 1
-                })
         }
+    }
+
+    pub type PingPongState = ActorModelState<PingPongActor, PingPongHistory>;
+
+    pub fn reaches(target: u32) -> impl Fn(&PingPongState) -> bool {
+        move |state| state.actor_states.iter().any(|count| **count == target)
     }
 }

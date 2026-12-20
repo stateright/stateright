@@ -425,10 +425,6 @@ mod test {
             fn next_state(&self, state: &usize, _: ()) -> Option<usize> {
                 Some(state + 1)
             }
-
-            fn properties(&self) -> Vec<crate::Property<Self>> {
-                panic!("browsing should not load properties");
-            }
         }
 
         let model = Counter {

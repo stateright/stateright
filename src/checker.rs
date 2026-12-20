@@ -11,10 +11,9 @@ mod simulation;
 mod visitor;
 mod worker_group;
 
-use crate::Fairness;
 use crate::has_discoveries::HasDiscoveries;
 pub use crate::report::ProgressReporter;
-use crate::{Expectation, Model, Property};
+use crate::{Expectation, Fairness, Model, Predicate, Property, Specification, SpecificationFor};
 use std::collections::HashMap;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
@@ -24,38 +23,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use worker_group::WorkerGroup;
 
-/// Shared by all workers for the duration of a single check.
-struct CheckContext<'a, M: Model> {
+struct Shutdown {
     stop: AtomicBool,
     deadline: Option<Instant>,
-    model: &'a M,
-    properties: Vec<Property<M>>,
-    assuming: Vec<Fairness<M>>,
 }
-impl<'a, M: Model> CheckContext<'a, M> {
+
+impl Shutdown {
     fn stopped(&self) -> bool {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             self.stop.store(true, Ordering::Relaxed)
         }
         self.stop.load(Ordering::Relaxed)
     }
-    fn new(timeout: Option<Duration>, model: &'a M) -> Arc<Self> {
+}
+
+/// Shared by all workers for the duration of a single check.
+struct CheckContext<'m, 's, M: Model> {
+    model: &'m M,
+    spec: &'s SpecificationFor<'s, 'm, M>,
+    shutdown: Shutdown,
+}
+
+impl<'m, 's, M: Model> CheckContext<'m, 's, M> {
+    fn new(timeout: Option<Duration>, model: &'m M, spec: &'s SpecificationFor<'s, 'm, M>) -> Self {
         let mut names = std::collections::HashSet::new();
-        let properties = model.properties();
-        for p in &properties {
+        for p in spec.properties {
             assert!(
                 names.insert(p.name),
                 "Property with name '{}' already exists",
                 p.name
             );
         }
-        Arc::new(Self {
-            stop: AtomicBool::new(false),
-            deadline: timeout.map(|d| Instant::now() + d),
+        Self {
             model,
-            properties,
-            assuming: model.fairness(),
-        })
+            spec,
+            shutdown: Shutdown {
+                stop: AtomicBool::new(false),
+                deadline: timeout.map(|d| Instant::now() + d),
+            },
+        }
     }
 }
 
@@ -157,7 +163,10 @@ macro_rules! impl_checker_options {
             }
 
             /// Visit each evaluated state.
-            pub fn visitor(mut self, visitor: impl CheckerVisitor<M> + Send + Sync + 'static) -> Self {
+            pub fn visitor(
+                mut self,
+                visitor: impl CheckerVisitor<M> + Send + Sync + 'static,
+            ) -> Self {
                 self.0.visitor = Some(Arc::new(visitor));
                 self
             }
@@ -175,6 +184,11 @@ macro_rules! impl_symmetry_options {
     ($name:ident) => {
         impl<M: Model> $name<M> {
             /// Enable symmetry reduction using the state's [`Representative`] implementation.
+            ///
+            /// Only group states that are interchangeable under the specification.
+            /// For example, if a property asks whether client 3 acquires a lock,
+            /// swapping client 3 with another client can hide a counterexample.
+            /// Keep client 3 fixed or disable symmetry reduction.
             pub fn symmetry(self) -> Self
             where
                 M::State: Representative,
@@ -183,6 +197,9 @@ macro_rules! impl_symmetry_options {
             }
 
             /// Enable symmetry reduction with a custom representative function.
+            ///
+            /// As with [`Self::symmetry`], the reduction must preserve the properties
+            /// and fairness assumptions of the specification.
             pub fn symmetry_fn(mut self, representative: fn(&M::State) -> M::State) -> Self {
                 self.0.symmetry = Some(representative);
                 self
@@ -208,41 +225,43 @@ impl<M: Model> BfsChecker<M> {
     /// predicates follow shortest paths. Parallel workers can discover longer paths first.
     ///
     /// This blocks until all workers have joined.
-    pub fn check<'a>(&self, model: &'a M) -> Report<'a, M>
+    pub fn check<'m>(&self, model: &'m M, spec: &SpecificationFor<'_, 'm, M>) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
-        self.execute(model, None)
+        self.execute(model, spec, None)
     }
 
     /// Report progress on the calling thread and call [`ProgressReporter::finish`]
     /// with the final report before returning it.
-    pub fn check_with_reporter<'a>(
+    pub fn check_with_reporter<'m>(
         &self,
-        model: &'a M,
+        model: &'m M,
+        spec: &SpecificationFor<'_, 'm, M>,
         mut reporter: impl ProgressReporter<M>,
-    ) -> Report<'a, M>
+    ) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
-        self.execute(model, Some(&mut reporter))
+        self.execute(model, spec, Some(&mut reporter))
     }
 
-    fn execute<'a>(
+    fn execute<'m>(
         &self,
-        model: &'a M,
+        model: &'m M,
+        spec: &SpecificationFor<'_, 'm, M>,
         reporter: Option<&mut dyn ProgressReporter<M>>,
-    ) -> Report<'a, M>
+    ) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
-        let context = CheckContext::new(self.0.timeout, model);
+        let context = CheckContext::new(self.0.timeout, model, spec);
         drive(&context, reporter, |workers, context| {
             bfs::BfsRun::spawn(workers, &self.0, context)
         })
@@ -261,41 +280,43 @@ impl<M: Model> DfsChecker<M> {
     /// but does not guarantee shortest paths.
     ///
     /// This blocks until all workers have joined.
-    pub fn check<'a>(&self, model: &'a M) -> Report<'a, M>
+    pub fn check<'m>(&self, model: &'m M, spec: &SpecificationFor<'_, 'm, M>) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
-        self.execute(model, None)
+        self.execute(model, spec, None)
     }
 
     /// Report progress on the calling thread and call [`ProgressReporter::finish`]
     /// with the final report before returning it.
-    pub fn check_with_reporter<'a>(
+    pub fn check_with_reporter<'m>(
         &self,
-        model: &'a M,
+        model: &'m M,
+        spec: &SpecificationFor<'_, 'm, M>,
         mut reporter: impl ProgressReporter<M>,
-    ) -> Report<'a, M>
+    ) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
-        self.execute(model, Some(&mut reporter))
+        self.execute(model, spec, Some(&mut reporter))
     }
 
-    fn execute<'a>(
+    fn execute<'m>(
         &self,
-        model: &'a M,
+        model: &'m M,
+        spec: &SpecificationFor<'_, 'm, M>,
         reporter: Option<&mut dyn ProgressReporter<M>>,
-    ) -> Report<'a, M>
+    ) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
-        let context = CheckContext::new(self.0.timeout, model);
+        let context = CheckContext::new(self.0.timeout, model, spec);
         drive(&context, reporter, |workers, context| {
             dfs::DfsRun::spawn(workers, &self.0, context)
         })
@@ -315,48 +336,56 @@ impl<M: Model> Simulator<M> {
     /// With the default stopping rule and no properties, each worker runs one trace.
     ///
     /// This blocks until all workers have joined.
-    pub fn check<'a, C>(&self, model: &'a M, seed: u64, chooser: C) -> Report<'a, M>
+    pub fn check<'m, C>(
+        &self,
+        model: &'m M,
+        spec: &SpecificationFor<'_, 'm, M>,
+        seed: u64,
+        chooser: C,
+    ) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
         C: Chooser<M>,
     {
-        self.execute(model, seed, chooser, None)
+        self.execute(model, spec, seed, chooser, None)
     }
 
     /// Report progress on the calling thread and call [`ProgressReporter::finish`]
     /// with the final report before returning it.
-    pub fn check_with_reporter<'a, C>(
+    pub fn check_with_reporter<'m, C>(
         &self,
-        model: &'a M,
+        model: &'m M,
+        spec: &SpecificationFor<'_, 'm, M>,
         seed: u64,
         chooser: C,
         mut reporter: impl ProgressReporter<M>,
-    ) -> Report<'a, M>
+    ) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
         C: Chooser<M>,
     {
-        self.execute(model, seed, chooser, Some(&mut reporter))
+        self.execute(model, spec, seed, chooser, Some(&mut reporter))
     }
 
-    fn execute<'a, C>(
+    fn execute<'m, C>(
         &self,
-        model: &'a M,
+        model: &'m M,
+        spec: &SpecificationFor<'_, 'm, M>,
         seed: u64,
         chooser: C,
         reporter: Option<&mut dyn ProgressReporter<M>>,
-    ) -> Report<'a, M>
+    ) -> Report<'m, M>
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
         M::Action: Clone + PartialEq,
         C: Chooser<M>,
     {
-        let context = CheckContext::new(self.0.timeout, model);
+        let context = CheckContext::new(self.0.timeout, model, spec);
         drive(&context, reporter, |workers, context| {
             simulation::SimulationRun::spawn(workers, &self.0, context, seed, chooser)
         })
@@ -368,14 +397,16 @@ impl<M: Model> Simulator<M> {
 /// A report borrows the checked model so it can replay discoveries.
 /// Simulations and searches bounded by depth or state count may
 /// leave paths unexplored.
-pub struct Report<'a, M: Model> {
-    progress: Progress<'a, M>,
+pub struct Report<'m, M: Model> {
+    progress: Progress<'m, M>,
     cancelled: bool,
 }
 
 /// Search statistics and discoveries. The reporter borrows these for one call.
-pub struct Progress<'a, M: Model> {
-    context: Arc<CheckContext<'a, M>>,
+pub struct Progress<'m, M: Model> {
+    model: &'m M,
+    properties: Vec<Property<'m, M::State>>,
+    assuming: Vec<Fairness<'m, M::Action>>,
     elapsed: Duration,
     reachability: bool,
     states: usize,
@@ -384,7 +415,7 @@ pub struct Progress<'a, M: Model> {
     discoveries: HashMap<&'static str, Path<M::State, M::Action>>,
 }
 impl<M: Model> Progress<'_, M> {
-    fn update(&mut self, run: &impl Run<M>, elapsed: Duration)
+    fn update(&mut self, run: &impl Run, elapsed: Duration)
     where
         M::State: Clone + PartialEq,
         M::Action: Clone + PartialEq,
@@ -396,7 +427,7 @@ impl<M: Model> Progress<'_, M> {
         self.reachability = run.checks_reachability();
         // Workers publish the first witness for each property. Release the map
         // guard before replaying a new path through user code.
-        for property in &self.context.properties {
+        for property in &self.properties {
             if self.discoveries.contains_key(property.name) {
                 continue;
             }
@@ -405,7 +436,7 @@ impl<M: Model> Progress<'_, M> {
                 .get(property.name)
                 .map(|d| d.value().clone());
             if let Some((indices, loop_start)) = discovery {
-                let path = Path::from_action_indices(run.model(), indices.into())
+                let path = Path::from_action_indices(self.model, indices.into())
                     .with_loop_start(loop_start);
                 self.discoveries.insert(property.name, path);
             }
@@ -413,19 +444,21 @@ impl<M: Model> Progress<'_, M> {
     }
 }
 
-fn drive<'a, 'env, M: Model, R: Run<M>>(
-    context: &'env Arc<CheckContext<'a, M>>,
+fn drive<'m, 'env, M: Model, R: Run>(
+    context: &'env CheckContext<'m, 'env, M>,
     mut reporter: Option<&mut dyn ProgressReporter<M>>,
-    start: impl for<'s> FnOnce(&mut WorkerGroup<'s, 'env>, Arc<CheckContext<'a, M>>) -> R,
-) -> Report<'a, M>
+    start: impl for<'s> FnOnce(&mut WorkerGroup<'s, 'env>, &'env CheckContext<'m, 'env, M>) -> R,
+) -> Report<'m, M>
 where
-    'a: 'env,
+    'm: 'env,
     M::State: Clone + PartialEq,
     M::Action: Clone + PartialEq,
 {
     let began = Instant::now();
     let mut progress = Progress {
-        context: context.clone(),
+        model: context.model,
+        properties: context.spec.properties.to_vec(),
+        assuming: context.spec.assuming.to_vec(),
         elapsed: Duration::ZERO,
         states: 0,
         unique: 0,
@@ -434,13 +467,13 @@ where
         discoveries: HashMap::new(),
     };
     let run = worker_group::run(
-        &context.stop,
-        |workers| start(workers, context.clone()),
+        &context.shutdown.stop,
+        |workers| start(workers, context),
         |run| {
             let reporter = reporter.as_deref_mut()?;
             progress.update(run, began.elapsed());
             if reporter.progress(&progress).is_break() {
-                context.stop.store(true, Ordering::Relaxed);
+                context.shutdown.stop.store(true, Ordering::Relaxed);
                 return None;
             }
             Some(reporter.interval())
@@ -448,7 +481,7 @@ where
     );
     progress.update(&run, began.elapsed());
     let report = Report {
-        cancelled: context.stop.load(Ordering::Relaxed),
+        cancelled: context.shutdown.stop.load(Ordering::Relaxed),
         progress,
     };
     if let Some(reporter) = reporter {
@@ -457,9 +490,7 @@ where
     report
 }
 
-trait Run<M: Model> {
-    /// Returns a reference to this checker's [`Model`].
-    fn model(&self) -> &M;
+trait Run {
     /// Indicate how many states have been generated including repeats. Always greater than or
     /// equal to [`Run::unique_state_count`].
     fn state_count(&self) -> usize;
@@ -483,11 +514,14 @@ trait Run<M: Model> {
 impl<M: Model> Progress<'_, M> {
     /// The borrowed model.
     pub fn model(&self) -> &M {
-        self.context.model
+        self.model
     }
-    /// The properties evaluated by this check.
-    pub fn properties(&self) -> &[Property<M>] {
-        &self.context.properties
+    /// The properties and fairness assumptions used for this check.
+    pub fn specification(&self) -> SpecificationFor<'_, '_, M> {
+        Specification {
+            properties: &self.properties,
+            assuming: &self.assuming,
+        }
     }
     /// Generated states including repeats.
     pub fn state_count(&self) -> usize {
@@ -529,7 +563,7 @@ impl<M: Model> Progress<'_, M> {
     ///
     /// Panics if the property name is unknown.
     pub fn discovery_classification(&self, name: &str) -> DiscoveryClassification {
-        let properties = self.properties();
+        let properties = self.specification().properties;
         let property = properties.iter().find(|p| p.name == name).unwrap();
         match property.expectation {
             Expectation::Always | Expectation::Eventually | Expectation::Reachable => {
@@ -539,9 +573,9 @@ impl<M: Model> Progress<'_, M> {
         }
     }
 }
-impl<'a, M: Model> Report<'a, M> {
+impl<'m, M: Model> Report<'m, M> {
     /// The final snapshot, even if there were no progress callbacks.
-    pub fn progress(&self) -> &Progress<'a, M> {
+    pub fn progress(&self) -> &Progress<'m, M> {
         &self.progress
     }
     /// Whether the reporter requested cancellation or the timeout expired.
@@ -553,9 +587,9 @@ impl<'a, M: Model> Report<'a, M> {
     pub fn model(&self) -> &M {
         self.progress.model()
     }
-    /// See [`Progress::properties`].
-    pub fn properties(&self) -> &[Property<M>] {
-        self.progress.properties()
+    /// See [`Progress::specification`].
+    pub fn specification(&self) -> SpecificationFor<'_, '_, M> {
+        self.progress.specification()
     }
     /// See [`Progress::state_count`].
     pub fn state_count(&self) -> usize {
@@ -597,15 +631,15 @@ impl<'a, M: Model> Report<'a, M> {
     /// Verifies that examples exist for all `sometimes` properties and that no
     /// counterexamples exist for the remaining properties.
     ///
-    /// Panics if the check was cancelled or timed out, or if the model
-    /// declares an `always_reachable` property that this checker does not support.
+    /// Panics if the check was cancelled or timed out, or if the specification
+    /// includes an `always_reachable` property that this checker does not support.
     pub fn assert_properties(&self)
     where
         M::Action: Debug + Clone + PartialEq,
         M::State: Debug + Clone + PartialEq,
     {
         assert!(!self.was_cancelled(), "check incomplete");
-        for p in self.properties() {
+        for p in self.specification().properties {
             match p.expectation {
                 Expectation::Always => self.assert_no_discovery(p.name),
                 Expectation::Eventually => self.assert_no_discovery(p.name),
@@ -643,7 +677,8 @@ impl<'a, M: Model> Report<'a, M> {
         if !self.checks_reachability() {
             assert!(
                 !self
-                    .properties()
+                    .specification()
+                    .properties
                     .iter()
                     .any(|p| p.name == name && p.expectation == Expectation::Reachable),
                 "Cannot verify {name:?}: always_reachable requires BFS or DFS"
@@ -672,15 +707,16 @@ impl<'a, M: Model> Report<'a, M> {
         let found = self.assert_any_discovery(name);
         for init_state in self.model().init_states() {
             if let Some(path) = Path::from_actions(self.model(), init_state, &actions) {
-                let property = self.properties().iter().find(|p| p.name == name).unwrap();
+                let spec = self.specification();
+                let property = spec.properties.iter().find(|p| p.name == name).unwrap();
                 match property.expectation {
                     Expectation::Always => {
-                        if !(property.condition)(self.model(), path.last_state()) {
+                        if !(property.condition)(path.last_state()) {
                             return;
                         }
                     }
                     Expectation::Eventually => {
-                        if falsifies(self.model(), property, &path.into_vec()) {
+                        if falsifies(self.model(), spec.assuming, property, &path.into_vec()) {
                             return;
                         }
                         additional_info.push(
@@ -689,7 +725,7 @@ impl<'a, M: Model> Report<'a, M> {
                         );
                     }
                     Expectation::Sometimes => {
-                        if (property.condition)(self.model(), path.last_state()) {
+                        if (property.condition)(path.last_state()) {
                             return;
                         }
                     }
@@ -730,14 +766,14 @@ type EventuallyBits = id_set::IdSet;
 type Discovery = (Vec<usize>, Option<usize>);
 
 /// Whether some path from `state` reaches a state satisfying `condition`.
-fn reaches<M: Model>(model: &M, state: &M::State, condition: fn(&M, &M::State) -> bool) -> bool
+fn reaches<M: Model>(model: &M, state: &M::State, condition: Predicate<'_, M::State>) -> bool
 where
     M::State: Hash + Clone,
 {
     let mut seen = std::collections::HashSet::new();
     let mut pending = vec![state.clone()];
     while let Some(s) = pending.pop() {
-        if condition(model, &s) {
+        if condition(&s) {
             return true;
         }
         if seen.insert(crate::fingerprint(&s)) {
@@ -750,18 +786,18 @@ where
 
 /// Whether a path from an init state falsifies an `eventually` property: its condition never holds
 /// after the init state, or after a state satisfying its trigger, on a path that ends in a state
-/// with no successors or in a cycle that is fair to each class of [`Model::fairness`]. A cycle
+/// with no successors or in a cycle that is fair to each class of [`Specification::assuming`]. A cycle
 /// repeats, so its condition must not hold anywhere on it.
 fn falsifies<M: Model>(
     model: &M,
-    property: &Property<M>,
+    fairness: &[Fairness<'_, M::Action>],
+    property: &Property<'_, M::State>,
     path: &[(M::State, Option<M::Action>)],
 ) -> bool
 where
     M::State: PartialEq,
     M::Action: PartialEq,
 {
-    let fairness = model.fairness();
     let next = |s: &M::State| -> Vec<M::Action> {
         let steps = model.next_steps(s).into_iter();
         steps
@@ -775,25 +811,25 @@ where
         rest[j].0 == last.0
             && fairness.iter().all(|f| {
                 let cycle = &path[j..];
-                let enabled = |s: &M::State| next(s).iter().any(|a| (f.0)(model, a));
+                let enabled = |s: &M::State| next(s).iter().any(|a| (f.0)(a));
                 // Ignored actions appear in simulation paths but cannot
                 // satisfy weak or strong fairness.
-                cycle.iter().any(|(s, a)| {
-                    a.as_ref()
-                        .is_some_and(|a| (f.0)(model, a) && next(s).contains(a))
-                }) || if f.1 {
-                    !cycle.iter().any(|(s, _)| enabled(s))
-                } else {
-                    cycle.iter().any(|(s, _)| !enabled(s))
-                }
+                cycle
+                    .iter()
+                    .any(|(s, a)| a.as_ref().is_some_and(|a| (f.0)(a) && next(s).contains(a)))
+                    || if f.1 {
+                        !cycle.iter().any(|(s, _)| enabled(s))
+                    } else {
+                        cycle.iter().any(|(s, _)| !enabled(s))
+                    }
             })
     });
     ends.into_iter().chain(loops).any(|end| {
         (0..path.len()).any(|i| {
-            property.trigger.map_or(i == 0, |t| t(model, &path[i].0))
+            property.trigger.map_or(i == 0, |t| t(&path[i].0))
                 && path[i.min(end)..]
                     .iter()
-                    .all(|(s, _)| !(property.condition)(model, s))
+                    .all(|(s, _)| !(property.condition)(s))
         })
     })
 }
@@ -802,35 +838,64 @@ where
 mod test_check {
     use super::{BfsChecker, DfsChecker, Simulator, UniformChooser};
     use crate::test_util::Chain;
-    use crate::{Model, Property};
+    use crate::{Model, Property, Specification};
     use std::panic::{catch_unwind, panic_any};
     use std::thread;
 
     #[test]
     fn simultaneous_checks_borrow_the_same_model() {
         let limit = 8;
-        let model = Chain {
-            limit: &limit,
-            properties: vec![Property::sometimes("target", |m, state| state == m.limit)],
-        };
+        let model = Chain { limit: &limit };
+        let target = |state: &usize| *state == limit;
+        let properties = [Property::sometimes("target", &target)];
+        let spec = Specification::new(&properties);
         thread::scope(|scope| {
-            scope.spawn(|| model.check().assert_discovery("target", vec![(); limit]));
-            DfsChecker::default().check(&model).assert_properties();
+            scope.spawn(|| {
+                model
+                    .check(&spec)
+                    .assert_discovery("target", vec![(); limit])
+            });
+            DfsChecker::default()
+                .check(&model, &spec)
+                .assert_properties();
         });
         Simulator::default()
-            .check(&model, 42, UniformChooser)
+            .check(&model, &spec, 42, UniformChooser)
             .assert_properties();
     }
 
     #[test]
-    fn traversal_without_properties_continues_past_the_first_batch() {
-        let model = Chain {
-            limit: &2_000,
-            properties: vec![],
+    fn one_model_can_be_checked_against_different_properties() {
+        let model = Chain { limit: &3 };
+        let reaches = |target: usize| {
+            let at_target = |state: &usize| *state == target;
+            model
+                .check(&Specification::new(&[Property::sometimes(
+                    "target", &at_target,
+                )]))
+                .discovery("target")
         };
+        assert_eq!(reaches(2).unwrap().into_states(), vec![0, 1, 2]);
+        assert!(reaches(4).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "Property with name 'target' already exists")]
+    fn rejects_duplicate_property_names() {
+        let properties = [
+            Property::always("target", &|_| true),
+            Property::sometimes("target", &|_| false),
+        ];
+        Chain { limit: &3 }.check(&Specification::new(&properties));
+    }
+
+    #[test]
+    fn traversal_without_properties_continues_past_the_first_batch() {
+        let model = Chain { limit: &2_000 };
+        let spec = Specification::new(&[]);
         for threads in [1, 4] {
-            let bfs = BfsChecker::default().threads(threads).check(&model);
-            let dfs = DfsChecker::default().threads(threads).check(&model);
+            let bfs = BfsChecker::default().threads(threads).check(&model, &spec);
+            let dfs = DfsChecker::default().threads(threads).check(&model, &spec);
             assert_eq!(bfs.unique_state_count(), 2_001);
             assert_eq!(dfs.unique_state_count(), 2_001);
         }
@@ -838,12 +903,12 @@ mod test_check {
 
     #[test]
     fn liveness_panic_stops_parallel_search_and_preserves_the_payload() {
-        let model = Chain {
-            limit: &usize::MAX,
-            properties: vec![Property::eventually("finish", |_, _| panic_any(17_u32))],
-        };
+        let model = Chain { limit: &usize::MAX };
         let result = catch_unwind(|| {
-            BfsChecker::default().threads(4).check(&model);
+            BfsChecker::default().threads(4).check(
+                &model,
+                &Specification::new(&[Property::eventually("finish", &|_| panic_any(17_u32))]),
+            );
         });
         assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&17));
     }
@@ -853,23 +918,26 @@ mod test_check {
 mod test_eventually_property_checker {
     use super::falsifies;
     use crate::test_util::dgraph::DGraph;
-    use crate::{BfsChecker, DfsChecker, Model, Path, Property, StateRecorder};
+    use crate::{
+        BfsChecker, DfsChecker, Fairness, Model, Path, Property, Specification, StateRecorder,
+    };
 
     #[test]
     fn depth_limit_does_not_cause_an_eventuality_violation() {
-        let graph = DGraph::with_property(Property::eventually("reach 3", |_, s| *s == 3))
-            .with_path(vec![0, 1, 2, 3]);
+        let properties = [Property::eventually("reach 3", &|s| *s == 3)];
+        let spec = Specification::new(&properties);
+        let graph = DGraph::default().with_path(vec![0, 1, 2, 3]);
         let (bfs, bfs_visited) = StateRecorder::new_with_accessor();
         let (dfs, dfs_visited) = StateRecorder::new_with_accessor();
         for report in [
             BfsChecker::default()
                 .target_max_depth(3)
                 .visitor(bfs)
-                .check(&graph),
+                .check(&graph, &spec),
             DfsChecker::default()
                 .target_max_depth(3)
                 .visitor(dfs)
-                .check(&graph),
+                .check(&graph, &spec),
         ] {
             assert_eq!(report.max_depth(), 3);
             report.assert_no_discovery("reach 3");
@@ -879,30 +947,27 @@ mod test_eventually_property_checker {
         assert_eq!(dfs_visited(), vec![0, 1]);
     }
 
-    fn eventually_odd() -> Property<DGraph> {
-        Property::eventually("odd", |_, s| s % 2 == 1)
-    }
-
-    fn two_leads_to_odd() -> Property<DGraph> {
-        Property::leads_to("odd", |_, s| *s == 2, |_, s| s % 2 == 1)
-    }
+    const EVENTUALLY_ODD: Property<u8> = Property::eventually("odd", &|s| s % 2 == 1);
+    const EVENTUALLY_ODD_SPEC: Specification<u8, u8> = Specification::new(&[EVENTUALLY_ODD]);
+    const TWO_LEADS_TO_ODD_SPEC: Specification<u8, u8> =
+        Specification::new(&[Property::leads_to("odd", &|s| *s == 2, &|s| s % 2 == 1)]);
 
     #[test]
     fn can_validate_leads_to() {
         // 0 never reaches an odd state, but 2 does.
-        DGraph::with_property(two_leads_to_odd())
+        DGraph::default()
             .with_path(vec![0, 0])
             .with_path(vec![4, 2, 3, 2])
-            .check()
+            .check(&TWO_LEADS_TO_ODD_SPEC)
             .assert_properties();
     }
 
     #[test]
     fn can_discover_leads_to_counterexample() {
         // 1 is odd, but no state after 2 is.
-        let path = DGraph::with_property(two_leads_to_odd())
+        let path = DGraph::default()
             .with_path(vec![1, 2, 4, 2])
-            .check()
+            .check(&TWO_LEADS_TO_ODD_SPEC)
             .discovery("odd")
             .unwrap();
         assert_eq!(
@@ -910,9 +975,9 @@ mod test_eventually_property_checker {
             (Some(1), vec![1, 2, 4, 2])
         );
         // 4 starts the path before 5 and starts the cycle after 2.
-        let path = DGraph::with_property(two_leads_to_odd())
+        let path = DGraph::default()
             .with_path(vec![4, 5, 2, 4, 6, 4])
-            .check()
+            .check(&TWO_LEADS_TO_ODD_SPEC)
             .discovery("odd")
             .unwrap();
         assert_eq!(
@@ -922,62 +987,60 @@ mod test_eventually_property_checker {
     }
 
     #[test]
-    fn can_validate() {
-        DGraph::with_property(eventually_odd())
-            .with_path(vec![1]) // satisfied at terminal init
-            .with_path(vec![2, 3]) // satisfied at nonterminal init
-            .with_path(vec![2, 6, 7]) // satisfied at terminal next
-            .with_path(vec![4, 9, 10]) // satisfied at nonterminal next
-            .check()
+    fn validates_eventuality_on_finite_paths() {
+        DGraph::default()
+            .with_path(vec![1]) // satisfied at a terminal initial state
+            .with_path(vec![3, 8]) // satisfied at a nonterminal initial state
+            .with_path(vec![2, 6, 7]) // satisfied at a terminal successor
+            .with_path(vec![4, 9, 10]) // satisfied at a nonterminal successor
+            .check(&EVENTUALLY_ODD_SPEC)
             .assert_properties();
-        // Repeat with distinct state spaces since stateful checking skips visited states (which we
-        // don't expect here, but this is defense in depth).
-        DGraph::with_property(eventually_odd())
+        // Repeat with distinct state spaces since stateful checking skips visited states.
+        DGraph::default()
             .with_path(vec![1])
-            .check()
+            .check(&EVENTUALLY_ODD_SPEC)
             .assert_properties();
-        DGraph::with_property(eventually_odd())
-            .with_path(vec![2, 3])
-            .check()
+        DGraph::default()
+            .with_path(vec![3, 8])
+            .check(&EVENTUALLY_ODD_SPEC)
             .assert_properties();
-        DGraph::with_property(eventually_odd())
+        DGraph::default()
             .with_path(vec![2, 6, 7])
-            .check()
+            .check(&EVENTUALLY_ODD_SPEC)
             .assert_properties();
-        DGraph::with_property(eventually_odd())
+        DGraph::default()
             .with_path(vec![4, 9, 10])
-            .check()
+            .check(&EVENTUALLY_ODD_SPEC)
             .assert_properties();
     }
 
     #[test]
-    fn can_discover_counterexample() {
-        // i.e. can falsify
+    fn finds_eventuality_violations_on_finite_paths() {
         assert_eq!(
-            DGraph::with_property(eventually_odd())
+            DGraph::default()
                 .with_path(vec![0, 1])
                 .with_path(vec![0, 2])
-                .check()
+                .check(&EVENTUALLY_ODD_SPEC)
                 .discovery("odd")
                 .unwrap()
                 .into_states(),
             vec![0, 2]
         );
         assert_eq!(
-            DGraph::with_property(eventually_odd())
+            DGraph::default()
                 .with_path(vec![0, 1])
                 .with_path(vec![2, 4])
-                .check()
+                .check(&EVENTUALLY_ODD_SPEC)
                 .discovery("odd")
                 .unwrap()
                 .into_states(),
             vec![2, 4]
         );
         assert_eq!(
-            DGraph::with_property(eventually_odd())
+            DGraph::default()
                 .with_path(vec![0, 1, 4, 6])
                 .with_path(vec![2, 4, 8])
-                .check()
+                .check(&EVENTUALLY_ODD_SPEC)
                 .discovery("odd")
                 .unwrap()
                 .into_states(),
@@ -987,9 +1050,9 @@ mod test_eventually_property_checker {
 
     #[test]
     fn can_discover_counterexample_when_revisiting_a_state() {
-        let model = DGraph::with_property(eventually_odd()).with_path(vec![0, 2, 4, 2]);
-        let bfs = model.check();
-        let dfs = DfsChecker::default().check(&model);
+        let graph = DGraph::default().with_path(vec![0, 2, 4, 2]);
+        let bfs = BfsChecker::default().check(&graph, &EVENTUALLY_ODD_SPEC);
+        let dfs = DfsChecker::default().check(&graph, &EVENTUALLY_ODD_SPEC);
         for path in [bfs.discovery("odd"), dfs.discovery("odd")] {
             let path = path.unwrap();
             assert_eq!(path.loop_start(), Some(1));
@@ -998,10 +1061,10 @@ mod test_eventually_property_checker {
         bfs.assert_discovery("odd", vec![2, 4, 2]);
         // Revisiting 4 on a path where no state is odd, after first visiting it from 1.
         assert_eq!(
-            DGraph::with_property(eventually_odd())
+            DGraph::default()
                 .with_path(vec![0, 2, 4])
                 .with_path(vec![1, 4, 6])
-                .check()
+                .check(&EVENTUALLY_ODD_SPEC)
                 .discovery("odd")
                 .unwrap()
                 .into_states(),
@@ -1011,43 +1074,47 @@ mod test_eventually_property_checker {
 
     #[test]
     fn can_validate_cycles_that_satisfy_the_property() {
-        DGraph::with_property(eventually_odd())
+        DGraph::default()
             .with_path(vec![0, 2, 3, 2])
             .with_path(vec![4, 5, 4])
-            .check()
+            .check(&EVENTUALLY_ODD_SPEC)
             .assert_properties();
     }
     #[test]
     fn can_discover_counterexample_only_on_fair_cycles() {
         // 0 and 2 cycle, and both can move to 1.
-        let graph = || {
-            DGraph::with_property(eventually_odd())
-                .with_path(vec![0, 2, 0, 1])
-                .with_path(vec![2, 1])
-        };
-        let path = graph().check().discovery("odd").unwrap();
+        let graph = DGraph::default()
+            .with_path(vec![0, 2, 0, 1])
+            .with_path(vec![2, 1]);
+        let path = graph.check(&EVENTUALLY_ODD_SPEC).discovery("odd").unwrap();
         assert_eq!(
             (path.loop_start(), path.into_states()),
             (Some(0), vec![0, 2, 0])
         );
         // A fair move to 1 is never taken although it stays enabled.
-        graph()
-            .with_fairness(|_, a| *a == 1)
-            .check()
+        graph
+            .check(&Specification {
+                properties: &[EVENTUALLY_ODD],
+                assuming: &[Fairness::weak(&|a| *a == 1)],
+            })
             .assert_properties();
         // A fair move to an even state is taken.
-        let path = graph()
-            .with_fairness(|_, a| a % 2 == 0)
-            .check()
+        let path = graph
+            .check(&Specification {
+                properties: &[EVENTUALLY_ODD],
+                assuming: &[Fairness::weak(&|a| a % 2 == 0)],
+            })
             .discovery("odd")
             .unwrap();
         assert_eq!(path.into_states(), vec![0, 2, 0]);
         // Passing 4 disables the fair move to 1.
-        let path = DGraph::with_property(eventually_odd())
+        let path = DGraph::default()
             .with_path(vec![0, 2, 4, 0, 1])
             .with_path(vec![2, 1])
-            .with_fairness(|_, a| *a == 1)
-            .check()
+            .check(&Specification {
+                properties: &[EVENTUALLY_ODD],
+                assuming: &[Fairness::weak(&|a| *a == 1)],
+            })
             .discovery("odd")
             .unwrap();
         assert_eq!(
@@ -1060,34 +1127,39 @@ mod test_eventually_property_checker {
     fn can_ignore_cycles_that_strong_fairness_rules_out() {
         // 0 and 1 alternate, and only 1 can move to 3: the move is enabled again and again, but not
         // throughout.
-        let graph = || {
-            DGraph::with_property(Property::eventually("three", |_, s| *s == 3))
-                .with_path(vec![0, 1, 0])
-                .with_path(vec![1, 3])
-        };
-        let path = graph()
-            .with_fairness(|_, a| *a == 3)
-            .check()
+        let properties = [Property::eventually("three", &|s| *s == 3)];
+        let graph = DGraph::default()
+            .with_path(vec![0, 1, 0])
+            .with_path(vec![1, 3]);
+        let path = graph
+            .check(&Specification {
+                properties: &properties,
+                assuming: &[Fairness::weak(&|a| *a == 3)],
+            })
             .discovery("three")
             .unwrap();
         assert_eq!(
             (path.loop_start(), path.into_states()),
             (Some(0), vec![0, 1, 0])
         );
-        graph()
-            .with_strong_fairness(|_, a| *a == 3)
-            .check()
+        graph
+            .check(&Specification {
+                properties: &properties,
+                assuming: &[Fairness::strong(&|a| *a == 3)],
+            })
             .assert_properties();
     }
 
     #[test]
-    fn can_discover_a_fair_cycle_inside_a_component_that_strong_fairness_rules_out() {
+    fn finds_a_fair_subcycle_under_strong_fairness() {
         // A cycle through 2, which can move to 5, is unfair, but 0 and 4 still cycle without it.
-        let path = DGraph::with_property(Property::eventually("five", |_, s| *s == 5))
+        let path = DGraph::default()
             .with_path(vec![0, 2, 0, 4, 0])
             .with_path(vec![2, 5])
-            .with_strong_fairness(|_, a| *a == 5)
-            .check()
+            .check(&Specification {
+                properties: &[Property::eventually("five", &|s| *s == 5)],
+                assuming: &[Fairness::strong(&|a| *a == 5)],
+            })
             .discovery("five")
             .unwrap();
         let (start, states) = (path.loop_start().unwrap(), path.into_states());
@@ -1095,26 +1167,48 @@ mod test_eventually_property_checker {
     }
 
     #[test]
+    fn report_retains_fairness_assumptions() {
+        // Staying at 0 forever ignores the enabled move to 2. Staying at 1 is fair.
+        let graph = DGraph::default()
+            .with_path(vec![0, 0, 2])
+            .with_path(vec![0, 1, 1]);
+        let target = 2;
+        let reached = |s: &u8| *s == target;
+        let advance = |a: &u8| *a == target;
+        let report = {
+            let properties = [Property::eventually("target", &reached)];
+            let assuming = [Fairness::weak(&advance)];
+            graph.check(&Specification {
+                properties: &properties,
+                assuming: &assuming,
+            })
+        };
+        report.assert_discovery("target", vec![1, 1]);
+        let unfair = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            report.assert_discovery("target", vec![0]);
+        }));
+        assert!(unfair.is_err());
+    }
+
+    #[test]
     fn can_validate_counterexamples_against_fairness() {
-        let graph = DGraph::with_property(eventually_odd())
+        let graph = DGraph::default()
             .with_path(vec![0, 2, 0, 1])
             .with_path(vec![2, 1]);
         let path = Path::from_actions(&graph, 0, &[2, 0]).unwrap().into_vec();
-        assert!(falsifies(&graph, &eventually_odd(), &path));
-        let fair = graph.with_fairness(|_, a| *a == 1);
-        assert!(!falsifies(&fair, &eventually_odd(), &path));
-        // On a cycle through 0 and 2, only 0 can move to 1.
-        let flicker = || DGraph::with_property(eventually_odd()).with_path(vec![0, 2, 0, 1]);
-        let path = Path::from_actions(&flicker(), 0, &[2, 0])
-            .unwrap()
-            .into_vec();
-        let weak = flicker().with_fairness(|_, a| *a == 1);
-        assert!(falsifies(&weak, &eventually_odd(), &path));
-        let strong = flicker().with_strong_fairness(|_, a| *a == 1);
-        assert!(!falsifies(&strong, &eventually_odd(), &path));
+        let weak = [Fairness::weak(&|a: &u8| *a == 1)];
+        assert!(falsifies(&graph, &[], &EVENTUALLY_ODD, &path));
+        assert!(!falsifies(&graph, &weak, &EVENTUALLY_ODD, &path));
+
+        // On this cycle only 0 can move to 1.
+        let flicker = DGraph::default().with_path(vec![0, 2, 0, 1]);
+        let path = Path::from_actions(&flicker, 0, &[2, 0]).unwrap().into_vec();
+        let strong = [Fairness::strong(&|a: &u8| *a == 1)];
+        assert!(falsifies(&flicker, &weak, &EVENTUALLY_ODD, &path));
+        assert!(!falsifies(&flicker, &strong, &EVENTUALLY_ODD, &path));
     }
 
-    type Condition = fn(&DGraph, &u8) -> bool;
+    type Condition = crate::Predicate<'static, u8>;
 
     /// Whether a cycle through `set` is fair: one on which each weak class is taken or disabled
     /// somewhere, and each strong class enabled anywhere is taken. A component with a strong class
@@ -1124,7 +1218,6 @@ mod test_eventually_property_checker {
         edges: &[(u8, u8)],
         weak: &[Condition],
         strong: &[Condition],
-        graph: &DGraph,
     ) -> bool {
         let successors = |s: usize| {
             edges
@@ -1150,11 +1243,11 @@ mod test_eventually_property_checker {
                 .copied()
                 .filter(|&m| reach[u][m] && reach[m][u])
                 .collect();
-            let enabled = |m: usize, f: &Condition| successors(m).any(|t| f(graph, &(t as u8)));
+            let enabled = |m: usize, f: &Condition| successors(m).any(|t| f(&(t as u8)));
             let taken = |f: &Condition| {
                 members
                     .iter()
-                    .any(|&m| successors(m).any(|t| members.contains(&t) && f(graph, &(t as u8))))
+                    .any(|&m| successors(m).any(|t| members.contains(&t) && f(&(t as u8))))
             };
             if !weak
                 .iter()
@@ -1171,7 +1264,7 @@ mod test_eventually_property_checker {
                 .copied()
                 .filter(|&m| !unmet.iter().any(|f| enabled(m, f)))
                 .collect();
-            unmet.is_empty() || fair_cycle(&rest, edges, weak, strong, graph)
+            unmet.is_empty() || fair_cycle(&rest, edges, weak, strong)
         })
     }
 
@@ -1184,15 +1277,16 @@ mod test_eventually_property_checker {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) % n
         };
-        let classes: [Condition; 3] = [|_, a| a % 3 == 0, |_, a| *a < 3, |_, a| *a == 5];
-        let triggers: [Option<Condition>; 3] =
-            [None, Some(|_, s| *s == 2), Some(|_, s| s % 3 == 0)];
+        let classes: [Condition; 3] = [&|a| a % 3 == 0, &|a| *a < 3, &|a| *a == 5];
+        let triggers: [Option<Condition>; 3] = [None, Some(&|s| *s == 2), Some(&|s| s % 3 == 0)];
         for _ in 0..4_000 {
             let trigger = triggers[random(3) as usize];
-            let mut graph = DGraph::with_property(match trigger {
-                None => eventually_odd(),
-                Some(trigger) => Property::leads_to("odd", trigger, |_, s| s % 2 == 1),
-            });
+            let mut graph = DGraph::default();
+            let mut assuming = Vec::new();
+            let properties = [match trigger {
+                None => EVENTUALLY_ODD,
+                Some(trigger) => Property::leads_to("odd", trigger, &|s| s % 2 == 1),
+            }];
             let (mut inits, mut edges) = (Vec::new(), Vec::new());
             let (mut weak, mut strong) = (Vec::new(), Vec::new());
             for _ in 0..1 + random(3) {
@@ -1205,11 +1299,11 @@ mod test_eventually_property_checker {
                 match random(4) {
                     0 => {
                         weak.push(class);
-                        graph = graph.with_fairness(class);
+                        assuming.push(Fairness::weak(class));
                     }
                     1 => {
                         strong.push(class);
-                        graph = graph.with_strong_fairness(class);
+                        assuming.push(Fairness::strong(class));
                     }
                     _ => {}
                 }
@@ -1227,7 +1321,7 @@ mod test_eventually_property_checker {
                     s % 2 == 0
                         && match trigger {
                             None => inits.contains(&(s as u8)),
-                            Some(trigger) => reachable[s] && trigger(&graph, &(s as u8)),
+                            Some(trigger) => reachable[s] && trigger(&(s as u8)),
                         }
                 })
                 .collect();
@@ -1240,8 +1334,11 @@ mod test_eventually_property_checker {
             let falsified = states
                 .iter()
                 .any(|&s| !edges.iter().any(|e| e.0 as usize == s))
-                || fair_cycle(&states, &edges, &weak, &strong, &graph);
-            let report = graph.check();
+                || fair_cycle(&states, &edges, &weak, &strong);
+            let report = graph.check(&Specification {
+                properties: &properties,
+                assuming: &assuming,
+            });
             let discovery = report.discovery("odd");
             assert_eq!(
                 discovery.is_some(),
@@ -1260,18 +1357,18 @@ mod test_eventually_property_checker {
     }
 
     #[test]
-    fn cannot_overwrite_discovery_when_having_other_properties() {
+    fn retains_discoveries_when_checking_multiple_properties() {
         assert_eq!(
-            DGraph::with_properties(vec![
-                eventually_odd(),
-                Property::always("ge_0", |_, s| *s >= 10)
-            ])
-            .with_path(vec![12, 14])
-            .with_path(vec![12, 15])
-            .check()
-            .discovery("odd")
-            .unwrap()
-            .into_states(),
+            DGraph::default()
+                .with_path(vec![12, 14])
+                .with_path(vec![12, 15])
+                .check(&Specification::new(&[
+                    EVENTUALLY_ODD,
+                    Property::always("ge_10", &|s| *s >= 10)
+                ]))
+                .discovery("odd")
+                .unwrap()
+                .into_states(),
             vec![12, 14]
         )
     }
@@ -1280,24 +1377,23 @@ mod test_eventually_property_checker {
 #[cfg(test)]
 mod test_first_discovery {
     use crate::test_util::dgraph::DGraph;
-    use crate::{DfsChecker, Model, Property};
+    use crate::{BfsChecker, DfsChecker, Property, Specification};
 
     #[test]
-    fn reports_a_shortest_counterexample_while_other_properties_keep_it_checking() {
+    fn retains_the_first_counterexample_as_search_continues() {
         // "six" is never reached, so the check visits every violating state.
-        let model = {
-            DGraph::with_properties(vec![
-                Property::always("below 2", |_, s| *s < 2),
-                Property::sometimes("six", |_, s| *s == 6),
-            ])
-            .with_path(vec![0, 1, 2, 3, 4])
-        };
-        let bfs = model.check();
+        let properties = [
+            Property::always("below 2", &|s| *s < 2),
+            Property::sometimes("six", &|s| *s == 6),
+        ];
+        let spec = Specification::new(&properties);
+        let graph = DGraph::default().with_path(vec![0, 1, 2, 3, 4]);
+        let bfs = BfsChecker::default().check(&graph, &spec);
         assert_eq!(
             bfs.discovery("below 2").unwrap().into_states(),
             vec![0, 1, 2]
         );
-        let dfs = DfsChecker::default().check(&model);
+        let dfs = DfsChecker::default().check(&graph, &spec);
         assert_eq!(
             dfs.discovery("below 2").unwrap().into_states(),
             vec![0, 1, 2]
@@ -1308,21 +1404,22 @@ mod test_first_discovery {
 #[cfg(test)]
 mod test_reachable_property_checker {
     use crate::test_util::dgraph::DGraph;
-    use crate::{BfsChecker, DfsChecker, Model, Property, Simulator, UniformChooser};
+    use crate::{
+        BfsChecker, DfsChecker, Model, Property, Simulator, Specification, UniformChooser,
+    };
 
-    fn zero_reachable() -> Property<DGraph> {
-        Property::always_reachable("zero", |_, s| *s == 0)
-    }
+    const ZERO_REACHABLE: Specification<u8, u8> =
+        Specification::new(&[Property::always_reachable("zero", &|s| *s == 0)]);
 
     fn zero_becomes_unreachable() -> DGraph {
-        DGraph::with_property(zero_reachable()).with_path(vec![0, 1])
+        DGraph::default().with_path(vec![0, 1])
     }
 
     #[test]
     fn both_exhaustive_checkers_detect_that_zero_becomes_unreachable() {
-        let model = zero_becomes_unreachable();
-        let bfs = model.check();
-        let dfs = DfsChecker::default().check(&model);
+        let graph = zero_becomes_unreachable();
+        let bfs = BfsChecker::default().check(&graph, &ZERO_REACHABLE);
+        let dfs = DfsChecker::default().check(&graph, &ZERO_REACHABLE);
         assert!(bfs.checks_reachability() && dfs.checks_reachability());
         bfs.assert_discovery("zero", vec![1]);
         dfs.assert_discovery("zero", vec![1]);
@@ -1331,39 +1428,41 @@ mod test_reachable_property_checker {
     #[test]
     #[should_panic(expected = "always_reachable requires BFS or DFS")]
     fn simulation_cannot_assert_skipped_reachability() {
+        let graph = zero_becomes_unreachable();
         Simulator::default()
             .target_state_count(4)
-            .check(&zero_becomes_unreachable(), 0, UniformChooser)
+            .check(&graph, &ZERO_REACHABLE, 0, UniformChooser)
             .assert_properties();
     }
 
     #[test]
-    fn can_validate() {
-        DGraph::with_property(zero_reachable())
+    fn validates_reachability_from_every_state() {
+        DGraph::default()
             .with_path(vec![0, 1, 2, 0])
             .with_path(vec![0, 3, 0])
-            .check()
+            .check(&ZERO_REACHABLE)
             .assert_properties();
     }
 
     #[test]
     fn can_discover_a_dead_end_or_a_cycle_that_never_returns() {
-        let graph = DGraph::with_property(zero_reachable())
+        let graph = DGraph::default()
             .with_path(vec![0, 1, 0])
             .with_path(vec![0, 2]);
-        let report = graph.check();
+        let report = graph.check(&ZERO_REACHABLE);
         assert_eq!(report.discovery("zero").unwrap().into_states(), vec![0, 2]);
         report.assert_discovery("zero", vec![2]);
-        let graph = DGraph::with_property(zero_reachable()).with_path(vec![0, 1, 2, 1]);
-        let report = graph.check();
+        let graph = DGraph::default().with_path(vec![0, 1, 2, 1]);
+        let report = graph.check(&ZERO_REACHABLE);
         assert_eq!(report.discovery("zero").unwrap().into_states(), vec![0, 1]);
     }
 
     #[test]
-    fn treats_states_past_the_target_depth_as_reaching_it() {
+    fn depth_limit_does_not_cause_a_reachability_violation() {
+        let graph = DGraph::default().with_path(vec![0, 1, 2, 3, 0]);
         BfsChecker::default()
             .target_max_depth(3)
-            .check(&DGraph::with_property(zero_reachable()).with_path(vec![0, 1, 2, 3, 0]))
+            .check(&graph, &ZERO_REACHABLE)
             .assert_no_discovery("zero");
     }
 
@@ -1377,7 +1476,7 @@ mod test_reachable_property_checker {
             (seed >> 33) % n
         };
         for _ in 0..2_000 {
-            let mut graph = DGraph::with_property(zero_reachable());
+            let mut graph = DGraph::default();
             let (mut inits, mut edges) = (Vec::new(), Vec::new());
             for _ in 0..1 + random(3) {
                 let path: Vec<u8> = (0..1 + random(6)).map(|_| random(5) as u8).collect();
@@ -1398,7 +1497,7 @@ mod test_reachable_property_checker {
                 }
             }
             let trapped = (0..5).any(|s| inits.iter().any(|&i| reach[i][s]) && !reach[s][0]);
-            let report = graph.check();
+            let report = graph.check(&ZERO_REACHABLE);
             let discovery = report.discovery("zero");
             assert_eq!(
                 discovery.is_some(),
@@ -1415,12 +1514,12 @@ mod test_reachable_property_checker {
 #[cfg(test)]
 mod test_path {
     use super::*;
-    use crate::test_util::linear_equation_solver::LinearEquation;
+    use crate::test_util::linear_equation_solver::Grid;
     use std::collections::VecDeque;
 
     #[test]
     fn can_build_path_from_action_indices() {
-        let model = LinearEquation { a: 2, b: 10, c: 14 };
+        let model = Grid;
         let action_indices = VecDeque::from(vec![
             0, // init state index: (0, 0)
             0, // action index 0: IncreaseX
@@ -1439,15 +1538,22 @@ mod test_path {
 #[cfg(test)]
 mod test_report {
     use crate::test_util::dgraph::DGraph;
-    use crate::{BfsChecker, DfsChecker, Property};
-    use crate::{report::WriteReporter, test_util::linear_equation_solver::LinearEquation};
+    use crate::{
+        BfsChecker, DfsChecker, Property, Specification,
+        report::WriteReporter,
+        test_util::linear_equation_solver::{Grid, solvable},
+    };
 
     #[test]
     fn report_includes_property_names_and_paths() {
         // BFS
         let mut written: Vec<u8> = Vec::new();
-        let model = LinearEquation { a: 2, b: 10, c: 14 };
-        BfsChecker::default().check_with_reporter(&model, WriteReporter::new(&mut written));
+        let model = Grid;
+        BfsChecker::default().check_with_reporter(
+            &model,
+            &Specification::new(&[solvable::<2, 10, 14>()]),
+            WriteReporter::new(&mut written),
+        );
         let output = String::from_utf8(written).unwrap();
         assert_eq!(output.matches("Done.").count(), 1);
         // We skip verification of the initial "Checking" message due to execution timing uncertainty.
@@ -1471,9 +1577,12 @@ mod test_report {
 
         // A counterexample that ends in a cycle
         let mut written: Vec<u8> = Vec::new();
-        let graph = DGraph::with_property(Property::eventually("odd", |_, s| s % 2 == 1))
-            .with_path(vec![0, 2, 4, 2]);
-        BfsChecker::default().check_with_reporter(&graph, WriteReporter::new(&mut written));
+        let graph = DGraph::default().with_path(vec![0, 2, 4, 2]);
+        BfsChecker::default().check_with_reporter(
+            &graph,
+            &Specification::new(&[Property::eventually("odd", &|s| s % 2 == 1)]),
+            WriteReporter::new(&mut written),
+        );
         let output = String::from_utf8(written).unwrap();
         assert!(
             output.ends_with(
@@ -1490,8 +1599,12 @@ mod test_report {
 
         // DFS
         let mut written: Vec<u8> = Vec::new();
-        let model = LinearEquation { a: 2, b: 10, c: 14 };
-        DfsChecker::default().check_with_reporter(&model, WriteReporter::new(&mut written));
+        let model = Grid;
+        DfsChecker::default().check_with_reporter(
+            &model,
+            &Specification::new(&[solvable::<2, 10, 14>()]),
+            WriteReporter::new(&mut written),
+        );
         let output = String::from_utf8(written).unwrap();
         assert!(
             output.contains("Done. states=55, unique=55, depth=28, sec="),

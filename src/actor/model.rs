@@ -4,7 +4,7 @@ use crate::actor::{
     Actor, ActorModelState, Command, Envelope, Id, Network, Out, RandomChoices, is_no_op,
     is_no_op_with_timer,
 };
-use crate::{Expectation, Model, Path, Property};
+use crate::{Model, Path};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
@@ -35,7 +35,6 @@ where
     pub lossy_network: LossyNetwork,
     /// Maximum number of actors that can be contemporarily crashed
     pub max_crashes: usize,
-    pub properties: Vec<Property<ActorModel<A, C, H>>>,
     pub record_msg_in: fn(cfg: &C, history: &H, envelope: Envelope<&A::Msg>) -> Option<H>,
     pub record_msg_out: fn(cfg: &C, history: &H, envelope: Envelope<&A::Msg>) -> Option<H>,
     pub within_boundary: fn(cfg: &C, state: &ActorModelState<A, H>) -> bool,
@@ -103,7 +102,6 @@ where
             init_network: Network::new_unordered_duplicating([]),
             lossy_network: LossyNetwork::No,
             max_crashes: 0,
-            properties: Default::default(),
             record_msg_in: |_, _, _| None,
             record_msg_out: |_, _, _| None,
             within_boundary: |_, _| true,
@@ -139,27 +137,6 @@ where
     /// Specifies the maximum number of actors that can be contemporarily crashed
     pub fn max_crashes(mut self, max_crashes: usize) -> Self {
         self.max_crashes = max_crashes;
-        self
-    }
-
-    /// Adds a [`Property`] to this model.
-    #[allow(clippy::type_complexity)]
-    pub fn property(
-        mut self,
-        expectation: Expectation,
-        name: &'static str,
-        condition: fn(&ActorModel<A, C, H>, &ActorModelState<A, H>) -> bool,
-    ) -> Self {
-        assert!(
-            !self.properties.iter().any(|p| p.name == name),
-            "Property with name '{name}' already exists"
-        );
-        self.properties.push(Property {
-            expectation,
-            name,
-            condition,
-            trigger: None,
-        });
         self
     }
 
@@ -856,10 +833,6 @@ where
         Some(svg)
     }
 
-    fn properties(&self) -> Vec<Property<Self>> {
-        self.properties.clone()
-    }
-
     fn within_boundary(&self, state: &Self::State) -> bool {
         (self.within_boundary)(&self.cfg, state)
     }
@@ -869,8 +842,12 @@ where
 mod test {
     use super::*;
     use crate::actor::ActorModelAction::*;
-    use crate::actor::actor_test_util::ping_pong::{PingPongCfg, PingPongMsg, PingPongMsg::*};
-    use crate::{BfsChecker, DfsChecker, PathRecorder, StateRecorder};
+    use crate::actor::actor_test_util::ping_pong::{
+        PingPongCfg, PingPongMsg, PingPongMsg::*, PingPongState, reaches,
+    };
+    use crate::{
+        BfsChecker, DfsChecker, PathRecorder, Predicate, Property, Specification, StateRecorder,
+    };
     use std::collections::{BTreeSet, HashSet};
     use std::sync::Arc;
 
@@ -904,7 +881,9 @@ mod test {
         }
         .into_model()
         .lossy_network(LossyNetwork::Yes);
-        let report = BfsChecker::default().visitor(recorder).check(&model);
+        let report = BfsChecker::default()
+            .visitor(recorder)
+            .check(&model, &Specification::new(&[]));
         assert_eq!(report.unique_state_count(), 14);
 
         let state_space = accessor();
@@ -1037,36 +1016,41 @@ mod test {
             }
         }
 
-        let model = ActorModel::new((), ())
-            .actor(MyActor::Client { server: 1.into() })
-            .actor(MyActor::Server)
-            .lossy_network(LossyNetwork::No)
-            .property(Expectation::Always, "Check everything", |_, _| true);
+        let model = || {
+            ActorModel::new((), ())
+                .actor(MyActor::Client { server: 1.into() })
+                .actor(MyActor::Server)
+                .lossy_network(LossyNetwork::No)
+        };
         assert_eq!(
-            model
-                .clone()
+            model()
                 .init_network(Network::new_unordered_duplicating([]))
-                .check()
+                .check(&Specification::new(&[]))
                 .unique_state_count(),
             2 // initial and delivery of Interesting
         );
         assert_eq!(
-            model
-                .clone()
+            model()
                 .init_network(Network::new_unordered_nonduplicating([]))
-                .check()
+                .check(&Specification::new(&[]))
                 .unique_state_count(),
             2 // initial and delivery of Interesting
         );
         assert_eq!(
-            model
-                .clone()
+            model()
                 .init_network(Network::new_ordered([]))
-                .check()
+                .check(&Specification::new(&[]))
                 .unique_state_count(),
             3 // initial, delivery of Uninteresting, and subsequent delivery of Interesting
         );
     }
+
+    const COUNTERS_WITHIN_ONE: Property<PingPongState> =
+        Property::always("delta within 1", &|state| {
+            let max = state.actor_states.iter().max().unwrap();
+            let min = state.actor_states.iter().min().unwrap();
+            **max - **min <= 1
+        });
 
     #[test]
     fn maintains_fixed_delta_despite_lossy_duplicating_network() {
@@ -1076,9 +1060,18 @@ mod test {
         }
         .into_model()
         .lossy_network(LossyNetwork::Yes);
-        let report = model.check();
+        let report = model.check(&Specification::new(&[COUNTERS_WITHIN_ONE]));
         assert_eq!(report.unique_state_count(), 4_094);
         report.assert_no_discovery("delta within 1");
+    }
+
+    fn progress_properties(
+        at_max: Predicate<'_, PingPongState>,
+    ) -> [Property<'_, PingPongState>; 2] {
+        [
+            COUNTERS_WITHIN_ONE,
+            Property::eventually("must reach max", at_max),
+        ]
     }
 
     #[test]
@@ -1089,7 +1082,8 @@ mod test {
         }
         .into_model()
         .lossy_network(LossyNetwork::Yes);
-        let report = model.check();
+        let at_max = reaches(model.cfg.max_nat);
+        let report = model.check(&Specification::new(&progress_properties(&at_max)));
         assert_eq!(report.unique_state_count(), 4_094);
 
         // can lose the first message and get stuck, for example
@@ -1112,7 +1106,8 @@ mod test {
         .into_model()
         .init_network(Network::new_unordered_nonduplicating([]))
         .lossy_network(LossyNetwork::No);
-        let report = model.check();
+        let at_max = reaches(model.cfg.max_nat);
+        let report = model.check(&Specification::new(&progress_properties(&at_max)));
         assert_eq!(report.unique_state_count(), 11);
         report.assert_no_discovery("must reach max");
     }
@@ -1125,7 +1120,13 @@ mod test {
         }
         .into_model()
         .lossy_network(LossyNetwork::No);
-        let report = model.check();
+        let max = model.cfg.max_nat;
+        let at_max = reaches(max);
+        let properties = [
+            COUNTERS_WITHIN_ONE,
+            Property::sometimes("can reach max", &at_max),
+        ];
+        let report = model.check(&Specification::new(&properties));
         assert_eq!(report.unique_state_count(), 11);
         assert_eq!(
             report
@@ -1134,7 +1135,7 @@ mod test {
                 .last_state()
                 .actor_states,
             // BFS keeps the first example it finds, where one actor reaches the max
-            vec![Arc::new(4), Arc::new(5)]
+            vec![Arc::new(max - 1), Arc::new(max)]
         );
     }
 
@@ -1143,6 +1144,7 @@ mod test {
         // ^ and in fact will never. This is a subtle distinction: we're exercising a
         //   falsifiable liveness property here (eventually must exceed max), whereas "will never"
         //   refers to a verifiable safety property (always will not exceed).
+
         let model = PingPongCfg {
             max_nat: 5,
             maintains_history: false,
@@ -1150,7 +1152,13 @@ mod test {
         .into_model()
         .init_network(Network::new_unordered_nonduplicating([]))
         .lossy_network(LossyNetwork::No);
-        let report = model.check();
+        let max = model.cfg.max_nat;
+        let above_max = reaches(max + 1);
+        let properties = [
+            COUNTERS_WITHIN_ONE,
+            Property::eventually("must exceed max", &above_max),
+        ];
+        let report = model.check(&Specification::new(&properties));
         assert_eq!(report.unique_state_count(), 11);
 
         // this is an example of a liveness property that fails to hold (due to the boundary)
@@ -1160,8 +1168,29 @@ mod test {
                 .unwrap()
                 .last_state()
                 .actor_states,
-            vec![Arc::new(5), Arc::new(5)]
+            vec![Arc::new(max), Arc::new(max)]
         );
+    }
+
+    #[test]
+    fn reliable_delivery_keeps_at_most_one_message_in_flight() {
+        let model = PingPongCfg {
+            max_nat: 5,
+            maintains_history: true,
+        }
+        .into_model()
+        .init_network(Network::new_unordered_nonduplicating([]))
+        .lossy_network(LossyNetwork::No);
+        let properties: [Property<PingPongState>; 2] = [
+            Property::sometimes("message received", &|state| state.history.0 > 0),
+            Property::always("at most one message in flight", &|state| {
+                let (received, sent) = state.history;
+                received <= sent && sent <= received + 1
+            }),
+        ];
+        model
+            .check(&Specification::new(&properties))
+            .assert_properties();
     }
 
     #[test]
@@ -1169,13 +1198,12 @@ mod test {
         assert_eq!(
             ActorModel::new((), ())
                 .actor(())
-                .property(Expectation::Always, "unused", |_, _| true) // force full traversal
                 .init_network(Network::new_unordered_duplicating([Envelope {
                     src: 0.into(),
                     dst: 99.into(),
                     msg: ()
                 }]))
-                .check()
+                .check(&Specification::new(&[]))
                 .unique_state_count(),
             1
         );
@@ -1216,16 +1244,18 @@ mod test {
             }
         }
 
-        let model = ActorModel::new((), ())
-            .actors(vec![OrderedNetworkActor, OrderedNetworkActor])
-            .property(Expectation::Always, "", |_, _| true)
-            .init_network(Network::new_unordered_nonduplicating([]));
+        let model = || {
+            ActorModel::new((), ())
+                .actors(vec![OrderedNetworkActor, OrderedNetworkActor])
+                .init_network(Network::new_unordered_nonduplicating([]))
+        };
 
         // Fewer states if network is ordered.
         let (recorder, accessor) = StateRecorder::new_with_accessor();
-        BfsChecker::default()
-            .visitor(recorder)
-            .check(&model.clone().init_network(Network::new_ordered([])));
+        BfsChecker::default().visitor(recorder).check(
+            &model().init_network(Network::new_ordered([])),
+            &Specification::new(&[]),
+        );
         let recipient_states: BTreeSet<Vec<u8>> = accessor()
             .into_iter()
             .map(|s| (*s.actor_states[1]).clone())
@@ -1237,9 +1267,10 @@ mod test {
 
         // More states if network is not ordered.
         let (recorder, accessor) = StateRecorder::new_with_accessor();
-        BfsChecker::default()
-            .visitor(recorder)
-            .check(&model.init_network(Network::new_unordered_nonduplicating([])));
+        BfsChecker::default().visitor(recorder).check(
+            &model().init_network(Network::new_unordered_nonduplicating([])),
+            &Specification::new(&[]),
+        );
         let recipient_states: BTreeSet<Vec<u8>> = accessor()
             .into_iter()
             .map(|s| (*s.actor_states[1]).clone())
@@ -1303,10 +1334,8 @@ mod test {
                     .actors([A, A])
                     .init_network(init_network)
                     .lossy_network(lossy)
-                    .property(Expectation::Always, "force visiting all states", |_, _| {
-                        true
-                    })
                     .within_boundary(|_, s| *s.actor_states[1] < 4),
+                &Specification::new(&[]),
             );
             accessor().into_iter().map(|p| p.into_actions()).collect()
         }
@@ -1396,8 +1425,7 @@ mod test {
         assert_eq!(
             ActorModel::new((), ())
                 .actor(TestActor)
-                .property(Expectation::Always, "unused", |_, _| true) // force full traversal
-                .check()
+                .check(&Specification::new(&[]))
                 .unique_state_count(),
             2
         );
@@ -1459,8 +1487,7 @@ mod test {
         assert_eq!(
             ActorModel::new((), ())
                 .actor(TestActor)
-                .property(Expectation::Always, "unused", |_, _| true) // force full traversal
-                .check()
+                .check(&Specification::new(&[]))
                 .unique_state_count(),
             4
         );
@@ -1526,8 +1553,7 @@ mod test {
         assert_eq!(
             ActorModel::new((), ())
                 .actor(TestActor)
-                .property(Expectation::Always, "unused", |_, _| true) // force full traversal
-                .check()
+                .check(&Specification::new(&[]))
                 .unique_state_count(),
             9
         );
@@ -1553,11 +1579,13 @@ mod test {
         }
 
         assert_eq!(
-            ActorModel::new((), ())
-                .actors(vec![TestActor; 3])
-                .max_crashes(1)
-                .property(Expectation::Always, "unused", |_, _| true) // force full traversal
-                .check()
+            BfsChecker::default()
+                .check(
+                    &ActorModel::new((), ())
+                        .actors(vec![TestActor; 3])
+                        .max_crashes(1),
+                    &Specification::new(&[])
+                )
                 .unique_state_count(),
             // comb(3, 1) + 1 (no actor is crashed) = 3 + 1 = 4
             4
@@ -1624,14 +1652,15 @@ mod test {
                 }
             }
         }
-        let model = ActorModel::new((), ())
-            .actor(TestActor(3))
-            .property(Expectation::Sometimes, "recovered", |_, state| {
+
+        let model = ActorModel::new((), ()).actor(TestActor(3)).max_crashes(1);
+        let report = model.check(&Specification::new(&[Property::sometimes(
+            "recovered",
+            &|state| {
                 let actor_state = state.actor_states.first().unwrap();
                 actor_state.non_volatile > actor_state.volatile
-            })
-            .max_crashes(1);
-        let report = model.check();
+            },
+        )]));
         report.assert_any_discovery("recovered");
     }
 }
@@ -1639,7 +1668,7 @@ mod test {
 #[cfg(test)]
 mod choice_test {
     use super::*;
-    use crate::{DfsChecker, StateRecorder};
+    use crate::{DfsChecker, Specification, StateRecorder};
     use choice::Choice;
 
     #[derive(Clone)]
@@ -1730,11 +1759,13 @@ mod choice_test {
             .actor(Choice::new(C { a: Id::from(0) }).or().or())
             .init_network(Network::new_unordered_nonduplicating([]))
             .record_msg_out(|_, out_count, _| Some(out_count + 1))
-            .property(Expectation::Always, "true", |_, _| true)
             .within_boundary(|_, state| state.history < 8);
 
         let (recorder, accessor) = StateRecorder::new_with_accessor();
-        DfsChecker::default().visitor(recorder).check(&sys);
+
+        DfsChecker::default()
+            .visitor(recorder)
+            .check(&sys, &Specification::new(&[]));
 
         type StateVector = choice![u8, char, String];
         let states: Vec<Vec<StateVector>> = accessor()

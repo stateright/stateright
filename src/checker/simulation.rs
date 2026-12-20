@@ -76,33 +76,28 @@ where
     }
 }
 
-pub(crate) struct SimulationRun<'s, M: Model> {
-    context: Arc<CheckContext<'s, M>>,
-
+pub(crate) struct SimulationRun {
     state_count: Arc<AtomicUsize>,
     max_depth: Arc<AtomicUsize>,
     discoveries: Arc<DashMap<&'static str, Discovery>>,
 }
 
-impl<'s, M> SimulationRun<'s, M>
-where
-    M: Model + Send + Sync + 's,
-    M::State: Hash + Send + 's,
-{
-    /// Create a simulation checker.
+impl SimulationRun {
+    /// Start the simulation workers.
     ///
     /// `seed` is the seed for the random selection of actions between states.
     /// It is passed straight through to the first trace on the first thread to allow for
     /// reproducibility. For other threads and traces it is regenerated using a [`StdRng`].
-    pub(crate) fn spawn<C: Chooser<M>>(
+    pub(crate) fn spawn<'s, M, C: Chooser<M>>(
         workers: &mut super::WorkerGroup<'_, 's>,
         options: &super::Options<M>,
-        context: Arc<CheckContext<'s, M>>,
+        context: &'s CheckContext<'_, '_, M>,
         seed: u64,
         chooser: C,
     ) -> Self
     where
-        M::State: Clone + PartialEq,
+        M: Model + Send + Sync + 's,
+        M::State: Hash + Send + Clone + PartialEq + 's,
         M::Action: Clone + PartialEq,
     {
         let symmetry = options.symmetry;
@@ -116,7 +111,6 @@ where
         let discoveries = Arc::new(DashMap::default());
 
         for t in 0..options.thread_count {
-            let context = Arc::clone(&context);
             let visitor = visitor.clone();
             let finish_when = Arc::clone(&finish_when);
 
@@ -131,13 +125,13 @@ where
                 // FIXME: use a reproducible rng, one that will not change over versions.
                 let mut rng = StdRng::seed_from_u64(seed);
                 loop {
-                    if context.stopped() {
+                    if context.shutdown.stopped() {
                         log::debug!("{t}: Got shutdown signal.");
                         break;
                     }
 
-                    Self::check_trace_from_initial::<C>(
-                        &context,
+                    Self::check_trace_from_initial(
+                        context,
                         seed,
                         &chooser,
                         &state_count,
@@ -153,7 +147,7 @@ where
                     // leading them all to shut down together.
                     if finish_when.matches(
                         &discoveries.iter().map(|r| *r.key()).collect(),
-                        &context.properties,
+                        context.spec.properties,
                     ) {
                         log::debug!("{t}: Discovery complete. Shutting down...");
                         return;
@@ -171,7 +165,6 @@ where
             });
         }
         SimulationRun {
-            context,
             state_count,
             max_depth,
             discoveries,
@@ -180,8 +173,8 @@ where
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::type_complexity)]
-    fn check_trace_from_initial<C: Chooser<M>>(
-        context: &CheckContext<'_, M>,
+    fn check_trace_from_initial<M: Model, C: Chooser<M>>(
+        context: &CheckContext<'_, '_, M>,
         seed: u64,
         chooser: &C,
         state_count: &AtomicUsize,
@@ -191,11 +184,12 @@ where
         global_max_depth: &AtomicUsize,
         symmetry: Option<fn(&M::State) -> M::State>,
     ) where
-        M::State: Clone + PartialEq,
+        M::State: Hash + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
         let model = context.model;
-        let properties = &context.properties;
+        let properties = context.spec.properties;
+        let assuming = context.spec.assuming;
 
         let mut chooser_state = chooser.new_state(seed);
 
@@ -216,7 +210,7 @@ where
         let mut loop_start = None;
         let mut ebits = {
             let mut ebits = EventuallyBits::new();
-            for (i, p) in context.properties.iter().enumerate() {
+            for (i, p) in properties.iter().enumerate() {
                 if let Property {
                     expectation: Expectation::Eventually,
                     trigger: None,
@@ -232,7 +226,7 @@ where
             return;
         }
         'outer: loop {
-            if context.stopped() {
+            if context.shutdown.stopped() {
                 return;
             }
             if action_path.len() - 1 > current_max_depth {
@@ -268,7 +262,7 @@ where
                 // A leads-to condition that holds before its trigger in the cycle
                 // will hold again after the trigger when the cycle repeats.
                 if symmetry.is_none()
-                    || !context.assuming.is_empty()
+                    || !assuming.is_empty()
                     || ebits.iter().any(|i| properties[i].trigger.is_some())
                 {
                     loop_start = Some(start);
@@ -300,7 +294,7 @@ where
                         condition: always,
                         ..
                     } => {
-                        if !always(model, &state) {
+                        if !always(&state) {
                             discoveries
                                 .entry(property.name)
                                 .or_insert_with(|| (action_path.clone(), None));
@@ -313,7 +307,7 @@ where
                         condition: sometimes,
                         ..
                     } => {
-                        if sometimes(model, &state) {
+                        if sometimes(&state) {
                             discoveries
                                 .entry(property.name)
                                 .or_insert_with(|| (action_path.clone(), None));
@@ -340,10 +334,10 @@ where
                         // discovery regardless of whether the eventually property is now satisfied
                         // (i.e. it might be falsifiable via a different path).
                         is_awaiting_discoveries = true;
-                        if trigger.is_some_and(|t| t(model, &state)) {
+                        if trigger.is_some_and(|t| t(&state)) {
                             ebits.insert(i);
                         }
-                        if eventually(model, &state) {
+                        if eventually(&state) {
                             ebits.remove(i);
                         }
                     }
@@ -400,7 +394,7 @@ where
             } else {
                 // Only symmetry reduction allows us to treat distinct states
                 // as equivalent. Fairness requires returning to the same state.
-                if symmetry.is_none() || !context.assuming.is_empty() {
+                if symmetry.is_none() || !assuming.is_empty() {
                     return;
                 }
 
@@ -411,7 +405,7 @@ where
                 for (i, p) in properties.iter().enumerate() {
                     if ebits.contains(i)
                         && p.trigger.is_some()
-                        && path[start..].iter().any(|(s, _)| (p.condition)(model, s))
+                        && path[start..].iter().any(|(s, _)| (p.condition)(s))
                     {
                         ebits.remove(i);
                     }
@@ -422,7 +416,11 @@ where
             None
         };
         for (i, property) in properties.iter().enumerate() {
-            if ebits.contains(i) && path.as_ref().is_none_or(|p| falsifies(model, property, p)) {
+            if ebits.contains(i)
+                && path
+                    .as_ref()
+                    .is_none_or(|p| falsifies(model, assuming, property, p))
+            {
                 discoveries
                     .entry(property.name)
                     .or_insert_with(|| (action_path.clone(), loop_start));
@@ -431,15 +429,7 @@ where
     }
 }
 
-impl<M> Run<M> for SimulationRun<'_, M>
-where
-    M: Model,
-    M::State: Hash,
-{
-    fn model(&self) -> &M {
-        self.context.model
-    }
-
+impl Run for SimulationRun {
     fn state_count(&self) -> usize {
         self.state_count.load(Ordering::Relaxed)
     }
@@ -462,12 +452,13 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::test_util::Chain;
+    use crate::test_util::dgraph::DGraph;
     use crate::test_util::linear_equation_solver::*;
-    use crate::test_util::{Chain, dgraph::DGraph};
-    use crate::{Fairness, PathRecorder, Progress, ProgressReporter, Report, Simulator};
-    use std::ops::ControlFlow;
-    use std::thread;
-    use std::time::Duration;
+    use crate::{
+        Fairness, PathRecorder, Progress, ProgressReporter, Report, Simulator, Specification,
+    };
+    use std::{ops::ControlFlow, thread, time::Duration};
 
     /// With this chooser, the simulator starts from the first initial state
     /// and always tries the first remaining action.
@@ -514,9 +505,6 @@ mod test {
                 Finish => Some(state + 2),
             }
         }
-        fn properties(&self) -> Vec<Property<Self>> {
-            vec![Property::always("below 2", |_, state| *state < 2)]
-        }
     }
 
     #[test]
@@ -526,7 +514,12 @@ mod test {
         // still last. The simulator used to record position 0 for both
         // attempts, so replay tried IgnoreFirst twice.
         let path = Simulator::default()
-            .check(&Ignores, 0, ChooseFirst)
+            .check(
+                &Ignores,
+                &Specification::new(&[Property::always("below 2", &|state| *state < 2)]),
+                0,
+                ChooseFirst,
+            )
             .discovery("below 2")
             .unwrap();
         assert_eq!(path.into_actions(), vec![IgnoreFirst, Finish]);
@@ -534,10 +527,14 @@ mod test {
 
     #[test]
     fn can_discover_a_loop_that_never_satisfies_an_eventually_property() {
-        let model = DGraph::with_property(Property::eventually("odd", |_, s| s % 2 == 1))
-            .with_path(vec![0, 2, 4, 2]);
+        let graph = DGraph::default().with_path(vec![0, 2, 4, 2]);
         let path = Simulator::default()
-            .check(&model, 0, UniformChooser)
+            .check(
+                &graph,
+                &Specification::new(&[Property::eventually("odd", &|s| s % 2 == 1)]),
+                0,
+                UniformChooser,
+            )
             .discovery("odd")
             .unwrap();
         assert_eq!(path.loop_start(), Some(1));
@@ -546,10 +543,10 @@ mod test {
 
     #[test]
     fn can_discover_a_loop_after_a_leads_to_trigger() {
-        let odd = || Property::leads_to("odd", |_, s| *s == 2, |_, s| s % 2 == 1);
-        let model = DGraph::with_property(odd()).with_path(vec![1, 2, 4, 2]);
+        let odd = || Property::leads_to("odd", &|s| *s == 2, &|s| s % 2 == 1);
+        let graph = DGraph::default().with_path(vec![1, 2, 4, 2]);
         let path = Simulator::default()
-            .check(&model, 0, UniformChooser)
+            .check(&graph, &Specification::new(&[odd()]), 0, UniformChooser)
             .discovery("odd")
             .unwrap();
         assert_eq!(
@@ -557,29 +554,25 @@ mod test {
             (Some(1), vec![1, 2, 4, 2])
         );
         // The cycle passes 1 before reaching the trigger.
+        let graph = DGraph::default().with_path(vec![0, 1, 2, 4, 0]);
         Simulator::default()
             .target_state_count(1_000)
-            .check(
-                &DGraph::with_property(odd()).with_path(vec![0, 1, 2, 4, 0]),
-                0,
-                UniformChooser,
-            )
+            .check(&graph, &Specification::new(&[odd()]), 0, UniformChooser)
             .assert_no_discovery("odd");
     }
 
     #[test]
     fn symmetry_checks_the_entire_leads_to_cycle() {
         let check = |states| {
+            let graph = DGraph::default().with_path(states);
             Simulator::default()
                 .symmetry_fn(|s| *s)
                 .target_state_count(10)
                 .check(
-                    &DGraph::with_property(Property::leads_to(
-                        "answer",
-                        |_, s| *s == 2,
-                        |_, s| *s == 1,
-                    ))
-                    .with_path(states),
+                    &graph,
+                    &Specification::new(&[Property::leads_to("answer", &|s| *s == 2, &|s| {
+                        *s == 1
+                    })]),
                     0,
                     ChooseFirst,
                 )
@@ -596,16 +589,13 @@ mod test {
     #[test]
     fn a_response_before_the_trigger_counts_on_a_reduced_cycle() {
         // States 0 and 3 are interchangeable. Both lead to the response at 1.
+        let graph = DGraph::default().with_path(vec![0, 1, 2, 3, 1]);
         Simulator::default()
             .symmetry_fn(|s| s % 3)
             .target_state_count(10)
             .check(
-                &DGraph::with_property(Property::leads_to(
-                    "answer",
-                    |_, s| *s == 2,
-                    |_, s| *s == 1,
-                ))
-                .with_path(vec![0, 1, 2, 3, 1]),
+                &graph,
+                &Specification::new(&[Property::leads_to("answer", &|s| *s == 2, &|s| *s == 1)]),
                 0,
                 ChooseFirst,
             )
@@ -615,15 +605,19 @@ mod test {
     #[test]
     fn a_pending_trigger_does_not_hide_an_independent_eventually_failure() {
         // The representative repeats at 2, before the concrete cycle closes.
-        let model = DGraph::with_properties(vec![
-            Property::eventually("odd", |_, s| s % 2 == 1),
-            Property::leads_to("response", |_, _| true, |_, s| s % 2 == 1),
-        ])
-        .with_path(vec![0, 2, 0]);
+        let graph = DGraph::default().with_path(vec![0, 2, 0]);
         let report = Simulator::default()
             .symmetry_fn(|s| s % 2)
             .target_state_count(10)
-            .check(&model, 0, ChooseFirst);
+            .check(
+                &graph,
+                &Specification::new(&[
+                    Property::eventually("odd", &|s| s % 2 == 1),
+                    Property::leads_to("response", &|_| true, &|s| s % 2 == 1),
+                ]),
+                0,
+                ChooseFirst,
+            );
         assert_eq!(report.assert_any_discovery("odd").loop_start(), None);
         assert_eq!(report.assert_any_discovery("response").loop_start(), None);
     }
@@ -631,13 +625,17 @@ mod test {
     #[test]
     fn ignores_loops_that_are_unfair() {
         // 0 and 2 cycle, and both can take the fair move to 1.
+        let graph = DGraph::default()
+            .with_path(vec![0, 2, 0, 1])
+            .with_path(vec![2, 1]);
         Simulator::default()
             .target_state_count(1_000)
             .check(
-                &DGraph::with_property(Property::eventually("odd", |_, s| s % 2 == 1))
-                    .with_path(vec![0, 2, 0, 1])
-                    .with_path(vec![2, 1])
-                    .with_fairness(|_, a| *a == 1),
+                &graph,
+                &Specification {
+                    properties: &[Property::eventually("odd", &|s| s % 2 == 1)],
+                    assuming: &[Fairness::weak(&|a| *a == 1)],
+                },
                 0,
                 UniformChooser,
             )
@@ -647,13 +645,16 @@ mod test {
     #[test]
     fn symmetry_does_not_bypass_fairness() {
         // Identity symmetry must give the same result as no reduction.
+        let graph = DGraph::default().with_path(vec![0, 0, 1]);
         Simulator::default()
             .symmetry_fn(|s| *s)
             .target_state_count(10)
             .check(
-                &DGraph::with_property(Property::eventually("done", |_, s| *s == 1))
-                    .with_path(vec![0, 0, 1])
-                    .with_fairness(|_, a| *a == 1),
+                &graph,
+                &Specification {
+                    properties: &[Property::eventually("done", &|s| *s == 1)],
+                    assuming: &[Fairness::weak(&|a| *a == 1)],
+                },
                 0,
                 ChooseFirst,
             )
@@ -663,14 +664,18 @@ mod test {
     #[test]
     fn equivalent_states_alone_do_not_establish_a_fair_cycle() {
         // 0 and 2 are interchangeable. The move to 3 stays enabled at both.
+        let graph = DGraph::default()
+            .with_path(vec![0, 2, 0, 3])
+            .with_path(vec![2, 3]);
         Simulator::default()
             .symmetry_fn(|s| s % 2)
             .target_state_count(10)
             .check(
-                &DGraph::with_property(Property::eventually("done", |_, s| *s == 3))
-                    .with_path(vec![0, 2, 0, 3])
-                    .with_path(vec![2, 3])
-                    .with_fairness(|_, a| *a == 3),
+                &graph,
+                &Specification {
+                    properties: &[Property::eventually("done", &|s| *s == 3)],
+                    assuming: &[Fairness::weak(&|a| *a == 3)],
+                },
                 0,
                 ChooseFirst,
             )
@@ -678,6 +683,10 @@ mod test {
     }
 
     // From 0, action 0 loops, 1 finishes, 2 leaves the boundary and 3 is ignored.
+    const FAIR: Specification<'static, 'static, u8, u8> = Specification {
+        properties: &[Property::eventually("done", &|s| *s == 1)],
+        assuming: &[Fairness::weak(&|a| *a == 1 || *a == 3)],
+    };
     struct FairRun(&'static [u8]);
 
     impl Model for FairRun {
@@ -701,14 +710,6 @@ mod test {
         fn within_boundary(&self, s: &u8) -> bool {
             *s != 2
         }
-
-        fn fairness(&self) -> Vec<Fairness<Self>> {
-            vec![Fairness::weak(|_, a| *a == 1 || *a == 3)]
-        }
-
-        fn properties(&self) -> Vec<Property<Self>> {
-            vec![Property::eventually("done", |_, s| *s == 1)]
-        }
     }
 
     #[test]
@@ -716,7 +717,7 @@ mod test {
         // The chooser tries 3, then 0. The enabled move to 1 is never taken.
         Simulator::default()
             .target_state_count(10)
-            .check(&FairRun(&[3, 1, 0]), 0, ChooseFirst)
+            .check(&FairRun(&[3, 1, 0]), &FAIR, 0, ChooseFirst)
             .assert_no_discovery("done");
     }
 
@@ -724,22 +725,21 @@ mod test {
     fn simulation_only_uses_in_bounds_successors() {
         Simulator::default()
             .target_state_count(10)
-            .check(&FairRun(&[2, 1]), 0, ChooseFirst)
+            .check(&FairRun(&[2, 1]), &FAIR, 0, ChooseFirst)
             .assert_no_discovery("done");
         // No in-bounds successor means the initial state itself is terminal.
         Simulator::default()
             .target_state_count(10)
-            .check(&FairRun(&[2]), 0, ChooseFirst)
+            .check(&FairRun(&[2]), &FAIR, 0, ChooseFirst)
             .assert_discovery("done", vec![]);
     }
 
     #[test]
     fn symmetry_preserves_a_concrete_fair_loop() {
-        let model = FairRun(&[0]);
         let path = Simulator::default()
             .symmetry_fn(|s| *s)
             .target_state_count(10)
-            .check(&model, 0, ChooseFirst)
+            .check(&FairRun(&[0]), &FAIR, 0, ChooseFirst)
             .assert_any_discovery("done");
         assert_eq!(path.loop_start(), Some(0));
         assert_eq!(path.into_states(), vec![0, 0]);
@@ -766,16 +766,15 @@ mod test {
                     Finish => Some(2),
                 }
             }
-            fn properties(&self) -> Vec<Property<Self>> {
-                vec![Property::sometimes("done", |_, state| *state == 2)]
-            }
         }
 
         let (visitor, paths) = PathRecorder::new_with_accessor();
-        let report =
-            Simulator::default()
-                .visitor(visitor)
-                .check(&IgnoresTwoActions, 0, ChooseFirst);
+        let report = Simulator::default().visitor(visitor).check(
+            &IgnoresTwoActions,
+            &Specification::new(&[Property::sometimes("done", &|state| *state == 2)]),
+            0,
+            ChooseFirst,
+        );
         let path = report.discovery("done").unwrap();
         assert!(paths().contains(&path));
         assert_eq!(*path.last_state(), 2);
@@ -785,8 +784,12 @@ mod test {
 
     #[test]
     fn can_complete_by_eliminating_properties() {
-        let model = LinearEquation { a: 2, b: 10, c: 14 };
-        let report = Simulator::default().check(&model, 0, UniformChooser);
+        let report = Simulator::default().check(
+            &Grid,
+            &Specification::new(&[solvable::<2, 10, 14>()]),
+            0,
+            UniformChooser,
+        );
         report.assert_properties();
 
         report.assert_discovery(
@@ -794,7 +797,6 @@ mod test {
             vec![Guess::IncreaseX, Guess::IncreaseY, Guess::IncreaseX],
         );
     }
-
     #[test]
     fn cancellation_calls_finish_once_on_the_calling_thread() {
         struct Stop<'a>(&'a mut usize, thread::ThreadId);
@@ -809,13 +811,11 @@ mod test {
                 *self.0 += 1;
             }
         }
-        let model = Chain {
-            limit: &usize::MAX,
-            properties: vec![],
-        };
+        let model = Chain { limit: &usize::MAX };
         let mut calls = 0;
         let report = Simulator::default().check_with_reporter(
             &model,
+            &Specification::new(&[]),
             42,
             UniformChooser,
             Stop(&mut calls, thread::current().id()),
@@ -826,13 +826,15 @@ mod test {
 
     #[test]
     fn simulation_timeout_does_not_cause_an_eventuality_violation() {
-        let model = Chain {
-            limit: &usize::MAX,
-            properties: vec![Property::eventually("finish", |_, _| false)],
-        };
+        let model = Chain { limit: &usize::MAX };
         let report = Simulator::default()
             .timeout(Duration::from_millis(25))
-            .check(&model, 0, UniformChooser);
+            .check(
+                &model,
+                &Specification::new(&[Property::eventually("finish", &|_| false)]),
+                0,
+                UniformChooser,
+            );
         assert!(report.was_cancelled());
         assert!(report.discovery("finish").is_none());
     }

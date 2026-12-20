@@ -104,7 +104,9 @@
 //! State { i: 1, s: [{t: 0, pc: 3}, {t: 0, pc: 3}]}
 //! ```
 
-use stateright::{report::WriteReporter, *};
+use stateright::{
+    DfsChecker, Model, Property, Representative, Specification, report::WriteReporter,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -188,12 +190,12 @@ impl Model for State {
             }
         }
     }
+}
 
-    fn properties(&self) -> Vec<Property<Self>> {
-        vec![Property::<Self>::always("fin", |_, state| {
-            state.s.iter().filter(|&s| s.pc == 3).count() as u8 == state.i
-        })]
-    }
+fn properties() -> [Property<'static, State>; 1] {
+    [Property::always("fin", &|state| {
+        state.s.iter().filter(|&s| s.pc == 3).count() as u8 == state.i
+    })]
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -205,7 +207,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let thread_count = args.opt_free_from_str()?.unwrap_or(3);
             println!("Model checking increment_lock with {thread_count} threads.");
             let model = State::new(thread_count);
-            DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
+            DfsChecker::parallel().check_with_reporter(
+                &model,
+                &Specification::new(&properties()),
+                WriteReporter::stdout(),
+            );
         }
         Some("check-sym") => {
             let thread_count = args.opt_free_from_str()?.unwrap_or(3);
@@ -213,9 +219,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Model checking increment_lock with {thread_count} threads using symmetry reduction."
             );
             let model = State::new(thread_count);
-            DfsChecker::parallel()
-                .symmetry()
-                .check_with_reporter(&model, WriteReporter::stdout());
+            DfsChecker::parallel().symmetry().check_with_reporter(
+                &model,
+                &Specification::new(&properties()),
+                WriteReporter::stdout(),
+            );
         }
         Some("explore") => {
             let thread_count = args.opt_free_from_str()?.unwrap_or(3);

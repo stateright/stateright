@@ -271,7 +271,7 @@ mod test {
     use crate::actor::ordered_reliable_link::{ActorWrapper, MsgWrapper};
     use crate::actor::{Actor, Id, Out};
     use crate::actor::{ActorModel, ActorModelAction, LossyNetwork, Network};
-    use crate::{Expectation, Model};
+    use crate::{Model, Property, Specification};
     use std::borrow::Cow;
 
     pub enum TestActor {
@@ -314,20 +314,16 @@ mod test {
         }
     }
 
-    fn model() -> ActorModel<ActorWrapper<TestActor>> {
-        ActorModel::new((), ())
-            .actor(ActorWrapper::with_default_timeout(TestActor::Sender {
-                receiver_id: Id::from(1),
-            }))
-            .actor(ActorWrapper::with_default_timeout(TestActor::Receiver))
-            .init_network(Network::new_unordered_duplicating([]))
-            .lossy_network(LossyNetwork::Yes)
-            .property(Expectation::Always, "no redelivery", |_, state| {
+    type LinkModel = ActorModel<ActorWrapper<TestActor>>;
+
+    fn properties() -> [Property<'static, <LinkModel as Model>::State>; 3] {
+        [
+            Property::always("no redelivery", &|state| {
                 let received = &state.actor_states[1].wrapped_state.0;
                 received.iter().filter(|(_, TestMsg(v))| *v == 42).count() < 2
                     && received.iter().filter(|(_, TestMsg(v))| *v == 43).count() < 2
-            })
-            .property(Expectation::Always, "ordered", |_, state| {
+            }),
+            Property::always("ordered", &|state| {
                 state.actor_states[1]
                     .wrapped_state
                     .0
@@ -335,29 +331,44 @@ mod test {
                     .map(|(_, TestMsg(v))| *v)
                     .fold((true, 0), |(acc, last), next| (acc && last <= next, next))
                     .0
-            })
-            // FIXME: convert to an eventually property once the liveness checker is complete
-            .property(Expectation::Sometimes, "delivered", |_, state| {
+            }),
+            // FIXME: Check eventual delivery once fairness rules out losing every retry.
+            Property::sometimes("delivered", &|state| {
                 state.actor_states[1].wrapped_state.0
                     == vec![(Id::from(0), TestMsg(42)), (Id::from(0), TestMsg(43))]
-            })
+            }),
+        ]
+    }
+
+    fn model() -> LinkModel {
+        ActorModel::new((), ())
+            .actor(ActorWrapper::with_default_timeout(TestActor::Sender {
+                receiver_id: Id::from(1),
+            }))
+            .actor(ActorWrapper::with_default_timeout(TestActor::Receiver))
+            .init_network(Network::new_unordered_duplicating([]))
+            .lossy_network(LossyNetwork::Yes)
             .within_boundary(|_, state| state.network.len() < 4)
     }
 
     #[test]
     fn messages_are_not_delivered_twice() {
-        model().check().assert_no_discovery("no redelivery");
+        model()
+            .check(&Specification::new(&properties()))
+            .assert_no_discovery("no redelivery");
     }
 
     #[test]
     fn messages_are_delivered_in_order() {
-        model().check().assert_no_discovery("ordered");
+        model()
+            .check(&Specification::new(&properties()))
+            .assert_no_discovery("ordered");
     }
 
     #[test]
-    fn messages_are_eventually_delivered() {
+    fn both_messages_can_be_delivered() {
         let model = model();
-        let report = model.check();
+        let report = model.check(&Specification::new(&properties()));
         report.assert_discovery(
             "delivered",
             vec![

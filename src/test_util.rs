@@ -1,6 +1,6 @@
 //! Utilities for tests.
 
-use crate::{Model, Property};
+use crate::Model;
 
 /// A path from zero through the given limit. Borrowing the limit
 /// lets tests exercise models containing non-`'static` references.
@@ -8,7 +8,6 @@ use crate::{Model, Property};
 /// or a worker panic.
 pub struct Chain<'a> {
     pub limit: &'a usize,
-    pub properties: Vec<Property<Self>>,
 }
 
 impl Model for Chain<'_> {
@@ -27,10 +26,6 @@ impl Model for Chain<'_> {
 
     fn next_state(&self, state: &usize, _: ()) -> Option<usize> {
         Some(state + 1)
-    }
-
-    fn properties(&self) -> Vec<Property<Self>> {
-        self.properties.clone()
     }
 }
 
@@ -71,75 +66,27 @@ pub mod binary_clock {
                 BinaryClockAction::GoHigh => Some(1),
             }
         }
-
-        fn properties(&self) -> Vec<Property<Self>> {
-            vec![Property::always("in [0, 1]", |_, state| {
-                0 <= *state && *state <= 1
-            })]
-        }
     }
 }
 
 /// A directed graph, specified via paths from initial states.
 pub mod dgraph {
-    use crate::*;
+    use crate::Model;
     use std::collections::{BTreeMap, BTreeSet};
 
-    #[derive(Clone)]
+    #[derive(Default)]
     pub struct DGraph {
         inits: BTreeSet<u8>,
         edges: BTreeMap<u8, BTreeSet<u8>>,
-        property: Vec<Property<DGraph>>,
-        /// Each fairness class's actions, and whether it is strong.
-        fairness: Vec<(Class, bool)>,
     }
 
-    type Class = fn(&DGraph, &u8) -> bool;
-
     impl DGraph {
-        pub fn with_properties(properties: Vec<Property<DGraph>>) -> Self {
-            DGraph {
-                inits: Default::default(),
-                edges: Default::default(),
-                property: properties,
-                fairness: Vec::new(),
-            }
-        }
-
-        /// Adds weak fairness for the actions, which are the states they lead to, that satisfy
-        /// `condition`.
-        pub fn with_fairness(mut self, condition: Class) -> Self {
-            self.fairness.push((condition, false));
-            self
-        }
-
-        /// Adds strong fairness for the actions that satisfy `condition`.
-        pub fn with_strong_fairness(mut self, condition: Class) -> Self {
-            self.fairness.push((condition, true));
-            self
-        }
-
-        pub fn with_property(property: Property<DGraph>) -> Self {
-            Self::with_properties(vec![property])
-        }
-
         pub fn with_path(mut self, path: Vec<u8>) -> Self {
-            let mut src = *path.first().unwrap();
-            DGraph {
-                inits: {
-                    self.inits.insert(src);
-                    self.inits
-                },
-                edges: {
-                    for &dst in path.iter().skip(1) {
-                        self.edges.entry(src).or_default().insert(dst);
-                        src = dst;
-                    }
-                    self.edges
-                },
-                property: self.property,
-                fairness: self.fairness,
+            self.inits.insert(path[0]);
+            for pair in path.windows(2) {
+                self.edges.entry(pair[0]).or_default().insert(pair[1]);
             }
+            self
         }
     }
 
@@ -159,21 +106,6 @@ pub mod dgraph {
 
         fn next_state(&self, _: &Self::State, action: Self::Action) -> Option<Self::State> {
             Some(action)
-        }
-
-        fn properties(&self) -> Vec<Property<Self>> {
-            self.property.clone()
-        }
-
-        fn fairness(&self) -> Vec<Fairness<Self>> {
-            let fair = |&(f, strong): &(_, bool)| {
-                if strong {
-                    Fairness::strong(f)
-                } else {
-                    Fairness::weak(f)
-                }
-            };
-            self.fairness.iter().map(fair).collect()
         }
     }
 }
@@ -203,12 +135,13 @@ pub mod function {
 pub mod linear_equation_solver {
     use crate::*;
 
-    /// Given `a`, `b`, and `c`, finds `x` and `y` such that `a*x + b*y = c` where all values are
-    /// in `u8`.
-    pub struct LinearEquation {
-        pub a: u8,
-        pub b: u8,
-        pub c: u8,
+    /// Explore pairs of wrapping bytes independently of the equation being solved.
+    pub struct Grid;
+
+    pub fn solvable<const A: u8, const B: u8, const C: u8>() -> Property<'static, (u8, u8)> {
+        Property::sometimes("solvable", &|&(x, y)| {
+            A.wrapping_mul(x).wrapping_add(B.wrapping_mul(y)) == C
+        })
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,7 +150,7 @@ pub mod linear_equation_solver {
         IncreaseY,
     }
 
-    impl Model for LinearEquation {
+    impl Model for Grid {
         type State = (u8, u8);
         type Action = Guess;
 
@@ -236,20 +169,6 @@ pub mod linear_equation_solver {
                 Guess::IncreaseX => Some((x.wrapping_add(1), y)),
                 Guess::IncreaseY => Some((x, y.wrapping_add(1))),
             }
-        }
-
-        fn properties(&self) -> Vec<Property<Self>> {
-            vec![Property::sometimes("solvable", |equation, solution| {
-                let LinearEquation { a, b, c } = equation;
-                let (x, y) = solution;
-
-                // dereference and enable wrapping so the equation is succinct
-                use std::num::Wrapping;
-                let (x, y) = (Wrapping(*x), Wrapping(*y));
-                let (a, b, c) = (Wrapping(*a), Wrapping(*b), Wrapping(*c));
-
-                a * x + b * y == c
-            })]
         }
     }
 }
@@ -282,10 +201,6 @@ pub mod panicker {
                 panic!("reached panic state");
             }
             Some(last_state + action)
-        }
-
-        fn properties(&self) -> Vec<Property<Self>> {
-            vec![Property::always("true", |_, _| true)]
         }
     }
 }

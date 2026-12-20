@@ -21,7 +21,7 @@
 //!     }
 //! }
 //!
-//! let report = MyModel.check();
+//! let report = MyModel.check(&Specification::new(&[]));
 //! ```
 //!
 //! ```text
@@ -48,7 +48,7 @@
 //! #     }
 //! # }
 //! #
-//! # let report = MyModel.check();
+//! # let report = MyModel.check(&Specification::new(&[]));
 //! ```
 
 mod densenatmap;

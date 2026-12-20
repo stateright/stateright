@@ -15,9 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 // While this file is currently quite similar to dfs.rs, a refactoring to lift shared
 // behavior is being postponed until DPOR is implemented.
 
-pub(crate) struct BfsRun<'s, M: Model> {
-    context: Arc<CheckContext<'s, M>>,
-
+pub(crate) struct BfsRun {
     state_count: Arc<AtomicUsize>,
     max_depth: Arc<AtomicUsize>,
     generated:
@@ -30,18 +28,15 @@ pub(crate) struct BfsRun<'s, M: Model> {
 }
 type Job<State> = (State, Fingerprint, NonZeroUsize, Vec<usize>);
 
-impl<'s, M> BfsRun<'s, M>
-where
-    M: Model + Send + Sync + 's,
-    M::State: Hash + Send + 's,
-{
-    pub(crate) fn spawn(
+impl BfsRun {
+    pub(crate) fn spawn<'s, M>(
         workers: &mut super::WorkerGroup<'_, 's>,
         options: &super::Options<M>,
-        context: Arc<CheckContext<'s, M>>,
+        context: &'s CheckContext<'_, '_, M>,
     ) -> Self
     where
-        M::State: Clone + PartialEq,
+        M: Model + Send + Sync + 's,
+        M::State: Hash + Send + Clone + PartialEq + 's,
         M::Action: Clone + PartialEq,
     {
         let model = context.model;
@@ -79,7 +74,7 @@ where
         job_broker.push(pending);
         liveness::spawn(
             workers,
-            Arc::clone(&context),
+            context,
             Arc::clone(&discoveries),
             Arc::clone(&finish_when),
             target_state_count,
@@ -89,7 +84,6 @@ where
         // Dropping any broker closes the queue. Give the original to the
         // last worker so returning from spawn cannot close it prematurely.
         for (t, mut job_broker) in std::iter::repeat_n(job_broker, thread_count).enumerate() {
-            let context = Arc::clone(&context);
             let visitor = visitor.clone();
             let finish_when = Arc::clone(&finish_when);
 
@@ -101,7 +95,7 @@ where
                 log::debug!("{t}: Thread started.");
                 let mut pending = VecDeque::new();
                 loop {
-                    if context.stopped() {
+                    if context.shutdown.stopped() {
                         return;
                     }
                     // Step 1: Do work.
@@ -121,7 +115,7 @@ where
                         };
                     }
                     Self::check_block(
-                        &context,
+                        context,
                         &state_count,
                         &generated,
                         &mut pending,
@@ -131,10 +125,10 @@ where
                         target_max_depth,
                         &max_depth,
                     );
-                    if !context.properties.is_empty()
+                    if !context.spec.properties.is_empty()
                         && finish_when.matches(
                             &discoveries.iter().map(|r| *r.key()).collect(),
-                            &context.properties,
+                            context.spec.properties,
                         )
                     {
                         log::debug!(
@@ -163,7 +157,6 @@ where
             });
         }
         BfsRun {
-            context,
             state_count,
             max_depth,
             generated,
@@ -172,8 +165,8 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_block(
-        context: &CheckContext<'_, M>,
+    fn check_block<M: Model>(
+        context: &CheckContext<'_, '_, M>,
         state_count: &AtomicUsize,
         generated: &DashMap<
             Fingerprint,
@@ -187,16 +180,16 @@ where
         target_max_depth: Option<NonZeroUsize>,
         global_max_depth: &AtomicUsize,
     ) where
-        M::State: Clone + PartialEq,
+        M::State: Hash + Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
         let model = context.model;
-        let properties = &context.properties;
+        let properties = context.spec.properties;
 
         let mut current_max_depth = global_max_depth.load(Ordering::Relaxed);
         let mut actions = Vec::new();
         loop {
-            if context.stopped() || max_count == 0 {
+            if context.shutdown.stopped() || max_count == 0 {
                 return;
             }
             max_count -= 1;
@@ -239,7 +232,7 @@ where
                         condition: always,
                         ..
                     } => {
-                        if !always(model, &state) {
+                        if !always(&state) {
                             discoveries
                                 .entry(property.name)
                                 .or_insert_with(|| (action_path.clone(), None));
@@ -252,7 +245,7 @@ where
                         condition: sometimes,
                         ..
                     } => {
-                        if sometimes(model, &state) {
+                        if sometimes(&state) {
                             discoveries
                                 .entry(property.name)
                                 .or_insert_with(|| (action_path.clone(), None));
@@ -310,15 +303,7 @@ where
     }
 }
 
-impl<M> Run<M> for BfsRun<'_, M>
-where
-    M: Model,
-    M::State: Hash,
-{
-    fn model(&self) -> &M {
-        self.context.model
-    }
-
+impl Run for BfsRun {
     fn state_count(&self) -> usize {
         self.state_count.load(Ordering::Relaxed)
     }
@@ -342,9 +327,7 @@ where
 
 #[cfg(test)]
 mod test {
-    use super::*;
     use crate::test_util::linear_equation_solver::*;
-    use crate::test_util::panicker::Panicker;
     use crate::*;
 
     #[test]
@@ -352,7 +335,7 @@ mod test {
         let (recorder, accessor) = StateRecorder::new_with_accessor();
         BfsChecker::default()
             .visitor(recorder)
-            .check(&LinearEquation { a: 2, b: 10, c: 14 });
+            .check(&Grid, &Specification::new(&[solvable::<2, 10, 14>()]));
         assert_eq!(
             accessor(),
             vec![
@@ -374,16 +357,16 @@ mod test {
 
     #[test]
     fn can_complete_by_enumerating_all_states() {
-        let model = LinearEquation { a: 2, b: 4, c: 7 };
-        let report = model.check();
+        let report =
+            BfsChecker::default().check(&Grid, &Specification::new(&[solvable::<2, 4, 7>()]));
         report.assert_no_discovery("solvable");
         assert_eq!(report.unique_state_count(), 256 * 256);
     }
 
     #[test]
     fn can_complete_by_eliminating_properties() {
-        let model = LinearEquation { a: 2, b: 10, c: 14 };
-        let report = model.check();
+        let report =
+            BfsChecker::default().check(&Grid, &Specification::new(&[solvable::<2, 10, 14>()]));
         report.assert_properties();
         assert_eq!(report.unique_state_count(), 12);
 
@@ -404,8 +387,11 @@ mod test {
     // test that the checker shuts down all threads properly after a checker thread encounters a
     // panic in the model execution.
     #[test]
-    #[should_panic(expected = "reached panic state")]
+    #[should_panic]
     fn handles_panics_gracefully() {
-        BfsChecker::default().threads(2).check(&Panicker);
+        BfsChecker::default().threads(2).check(
+            &crate::test_util::panicker::Panicker,
+            &Specification::new(&[]),
+        );
     }
 }

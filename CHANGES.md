@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+- Pass a `Specification` to each check. Move properties and fairness
+  assumptions out of `Model` and replace `ActorModel::property` calls
+  with entries in the specification. Property predicates take a state,
+  and fairness predicates take an action. Both can borrow local data.
+  Use `Specification::new(&[])` to traverse the state space without
+  checking properties.
+- `Property` is now parameterized by the state type, and `Fairness` by
+  the action type.
 - Checks now borrow the model and return a report after all workers stop.
-  Replace `model.checker().spawn_bfs().join()` with `model.check()`.
+  Replace `model.checker().spawn_bfs().join()` with `model.check(&spec)`.
   Breadth-first search, depth-first search, and simulation each
   default to one search worker. Use `parallel()` to run with more workers.
 - Use `check_with_reporter` to observe progress on the calling thread.

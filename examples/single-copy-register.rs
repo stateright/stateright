@@ -6,7 +6,7 @@ use stateright::actor::{Actor, ActorModel, Id, Network, Out};
 use stateright::report::WriteReporter;
 use stateright::semantics::LinearizabilityTester;
 use stateright::semantics::register::Register;
-use stateright::{DfsChecker, Expectation, Model};
+use stateright::{DfsChecker, Model, Property, Specification};
 use std::borrow::Cow;
 
 type RequestId = u64;
@@ -58,11 +58,14 @@ struct SingleCopyModelCfg {
     network: Network<<SingleCopyActor as Actor>::Msg>,
 }
 
+type SingleCopyModel = ActorModel<
+    RegisterActor<SingleCopyActor>,
+    SingleCopyModelCfg,
+    LinearizabilityTester<Id, Register<Value>>,
+>;
+
 impl SingleCopyModelCfg {
-    fn into_model(
-        self,
-    ) -> ActorModel<RegisterActor<SingleCopyActor>, Self, LinearizabilityTester<Id, Register<Value>>>
-    {
+    fn into_model(self) -> SingleCopyModel {
         ActorModel::new(
             self.clone(),
             LinearizabilityTester::new(Register(Value::default())),
@@ -73,10 +76,17 @@ impl SingleCopyModelCfg {
             server_count: self.server_count,
         }))
         .init_network(self.network)
-        .property(Expectation::Always, "linearizable", |_, state| {
+        .record_msg_in(RegisterMsg::record_returns)
+        .record_msg_out(RegisterMsg::record_invocations)
+    }
+}
+
+fn properties() -> [Property<'static, <SingleCopyModel as Model>::State>; 2] {
+    [
+        Property::always("linearizable", &|state| {
             state.history.serialized_history().is_some()
-        })
-        .property(Expectation::Sometimes, "value chosen", |_, state| {
+        }),
+        Property::sometimes("value chosen", &|state| {
             for env in state.network.iter_deliverable() {
                 if let RegisterMsg::GetOk(_req_id, value) = env.msg {
                     if *value != Value::default() {
@@ -85,10 +95,8 @@ impl SingleCopyModelCfg {
                 }
             }
             false
-        })
-        .record_msg_in(RegisterMsg::record_returns)
-        .record_msg_out(RegisterMsg::record_invocations)
-    }
+        }),
+    ]
 }
 
 #[cfg(test)]
@@ -103,7 +111,7 @@ fn can_model_single_copy_register() {
         network: Network::new_unordered_nonduplicating([]),
     }
     .into_model();
-    let report = DfsChecker::default().check(&model);
+    let report = DfsChecker::default().check(&model, &Specification::new(&properties()));
     report.assert_properties();
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
@@ -120,7 +128,7 @@ fn can_model_single_copy_register() {
         network: Network::new_unordered_nonduplicating([]),
     }
     .into_model();
-    let report = model.check();
+    let report = model.check(&Specification::new(&properties()));
     #[rustfmt::skip]
     report.assert_discovery("linearizable", vec![
         Deliver { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') },
@@ -158,7 +166,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network,
             }
             .into_model();
-            DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
+            DfsChecker::parallel().check_with_reporter(
+                &model,
+                &Specification::new(&properties()),
+                WriteReporter::stdout(),
+            );
         }
         Some("explore") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);

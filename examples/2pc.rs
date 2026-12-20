@@ -3,7 +3,9 @@
 //! by Jim Gray and Leslie Lamport.
 
 use stateright::report::WriteReporter;
-use stateright::{DfsChecker, Model, Property, Representative, Rewrite, RewritePlan};
+use stateright::{
+    DfsChecker, Model, Property, Representative, Rewrite, RewritePlan, Specification,
+};
 use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::ops::Range;
@@ -125,25 +127,6 @@ impl Model for TwoPhaseSys {
         }
         Some(state)
     }
-
-    fn properties(&self) -> Vec<Property<Self>> {
-        vec![
-            Property::<Self>::sometimes("abort agreement", |_, state| {
-                state.rm_state.iter().all(|s| s == &RmState::Aborted)
-            }),
-            Property::<Self>::sometimes("commit agreement", |_, state| {
-                state.rm_state.iter().all(|s| s == &RmState::Committed)
-            }),
-            Property::<Self>::always("consistent", |_, state| {
-                !state.rm_state.iter().any(|s1| {
-                    state
-                        .rm_state
-                        .iter()
-                        .any(|s2| s1 == &RmState::Aborted && s2 == &RmState::Committed)
-                })
-            }),
-        ]
-    }
 }
 
 // Implementing this trait enables symmetry reduction to speed up model checking (optional).
@@ -175,23 +158,44 @@ impl<T> Rewrite<T> for RmState {
     }
 }
 
+fn properties() -> [Property<'static, TwoPhaseState>; 3] {
+    [
+        Property::sometimes("abort agreement", &|state| {
+            state.rm_state.iter().all(|s| s == &RmState::Aborted)
+        }),
+        Property::sometimes("commit agreement", &|state| {
+            state.rm_state.iter().all(|s| s == &RmState::Committed)
+        }),
+        Property::always("consistent", &|state| {
+            !state.rm_state.iter().any(|s1| {
+                state
+                    .rm_state
+                    .iter()
+                    .any(|s2| s1 == &RmState::Aborted && s2 == &RmState::Committed)
+            })
+        }),
+    ]
+}
+
 #[cfg(test)]
 #[test]
 fn can_model_2pc() {
     // for very small state space (using BFS this time)
     let model = TwoPhaseSys { rms: 0..3 };
-    let report = model.check();
+    let report = model.check(&Specification::new(&properties()));
     assert_eq!(report.unique_state_count(), 288);
     report.assert_properties();
 
     // for slightly larger state space (using DFS this time)
     let model = TwoPhaseSys { rms: 0..5 };
-    let report = DfsChecker::default().check(&model);
+    let report = DfsChecker::default().check(&model, &Specification::new(&properties()));
     assert_eq!(report.unique_state_count(), 8_832);
     report.assert_properties();
 
     // reverify the larger state space with symmetry reduction
-    let report = DfsChecker::default().symmetry().check(&model);
+    let report = DfsChecker::default()
+        .symmetry()
+        .check(&model, &Specification::new(&properties()));
     assert_eq!(report.unique_state_count(), 665);
     report.assert_properties();
 }
@@ -205,7 +209,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rm_count = args.opt_free_from_str()?.unwrap_or(2);
             println!("Checking two phase commit with {rm_count} resource managers.");
             let model = TwoPhaseSys { rms: 0..rm_count };
-            DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
+            DfsChecker::parallel().check_with_reporter(
+                &model,
+                &Specification::new(&properties()),
+                WriteReporter::stdout(),
+            );
         }
         Some("check-sym") => {
             let rm_count = args.opt_free_from_str()?.unwrap_or(2);
@@ -213,9 +221,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Checking two phase commit with {rm_count} resource managers using symmetry reduction."
             );
             let model = TwoPhaseSys { rms: 0..rm_count };
-            DfsChecker::parallel()
-                .symmetry()
-                .check_with_reporter(&model, WriteReporter::stdout());
+            DfsChecker::parallel().symmetry().check_with_reporter(
+                &model,
+                &Specification::new(&properties()),
+                WriteReporter::stdout(),
+            );
         }
         Some("explore") => {
             let rm_count = args.opt_free_from_str()?.unwrap_or(2);

@@ -2,7 +2,7 @@
 
 use super::CheckContext;
 use crate::checker::Discovery;
-use crate::{Expectation, Fairness, Fingerprint, HasDiscoveries, Model, fingerprint};
+use crate::{Expectation, Fairness, Fingerprint, HasDiscoveries, Model, Predicate, fingerprint};
 use dashmap::DashMap;
 use id_set::IdSet;
 use std::collections::hash_map::Entry;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// one requires a sequential search.
 pub(super) fn spawn<'s, M>(
     workers: &mut super::WorkerGroup<'_, 's>,
-    context: Arc<CheckContext<'s, M>>,
+    context: &'s CheckContext<'_, '_, M>,
     discoveries: Arc<DashMap<&'static str, Discovery>>,
     finish_when: Arc<HasDiscoveries>,
     target_state_count: Option<NonZeroUsize>,
@@ -26,10 +26,10 @@ pub(super) fn spawn<'s, M>(
 {
     workers.spawn("liveness".to_owned(), move || {
         let model = context.model;
-        let properties = &context.properties;
-        let fairness = &context.assuming;
+        let properties = context.spec.properties;
+        let fairness = context.spec.assuming;
         let stop = |count: usize| {
-            context.stopped()
+            context.shutdown.stopped()
                 || target_state_count.is_some_and(|t| t.get() <= count)
                 || finish_when.matches(&discoveries.iter().map(|r| *r.key()).collect(), properties)
         };
@@ -58,7 +58,7 @@ pub(super) fn spawn<'s, M>(
 /// search stops at, past `target_max_depth`, counts as reaching it.
 fn trap<M>(
     model: &M,
-    condition: fn(&M, &M::State) -> bool,
+    condition: Predicate<'_, M::State>,
     target_max_depth: Option<NonZeroUsize>,
     stop: &dyn Fn(usize) -> bool,
 ) -> Option<Discovery>
@@ -81,7 +81,7 @@ where
             parent: parent.unwrap_or(id),
             index,
             previous: Vec::new(),
-            reaches: condition(model, &state),
+            reaches: condition(&state),
         });
         pending.push_back((state, id, depth));
         id
@@ -165,9 +165,9 @@ struct Node<State> {
 /// hold. Node ids are assigned in visiting order, so a node's id is also its Tarjan index.
 fn counterexample<M>(
     model: &M,
-    trigger: Option<fn(&M, &M::State) -> bool>,
-    condition: fn(&M, &M::State) -> bool,
-    fairness: &[Fairness<M>],
+    trigger: Option<Predicate<'_, M::State>>,
+    condition: Predicate<'_, M::State>,
+    fairness: &[Fairness<'_, M::Action>],
     target_max_depth: Option<NonZeroUsize>,
     stop: &dyn Fn(usize) -> bool,
 ) -> Option<Discovery>
@@ -205,12 +205,12 @@ where
                     }
                 }
             }
-            if !trigger(model, &state) {
+            if !trigger(&state) {
                 continue;
             }
         }
         let fp = fingerprint(&state);
-        if condition(model, &state) || ids.contains_key(&fp) {
+        if condition(&state) || ids.contains_key(&fp) {
             continue;
         }
         let mut frames = Vec::new();
@@ -229,13 +229,13 @@ where
                     model.actions(&state, &mut actions);
                     for (a, action) in actions.drain(..).enumerate() {
                         let classes: IdSet = (0..fairness.len())
-                            .filter(|&c| (fairness[c].0)(model, &action))
+                            .filter(|&c| (fairness[c].0)(&action))
                             .collect();
                         if let Some(t) = model.next_state(&state, action) {
                             if model.within_boundary(&t) {
                                 ends = false;
                                 enabled.inplace_union(&classes);
-                                if !condition(model, &t) {
+                                if !condition(&t) {
                                     todo.push((a, t, classes));
                                 }
                             }

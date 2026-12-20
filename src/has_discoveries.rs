@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::{Model, Property};
+use crate::Property;
 
 #[derive(Debug, Clone)]
 pub enum HasDiscoveries {
@@ -19,10 +19,10 @@ pub enum HasDiscoveries {
 }
 
 impl HasDiscoveries {
-    pub fn matches<M: Model>(
+    pub fn matches<S>(
         &self,
         discoveries: &BTreeSet<&'static str>,
-        properties: &[Property<M>],
+        properties: &[Property<'_, S>],
     ) -> bool {
         match self {
             HasDiscoveries::All => discoveries.len() == properties.len(),
