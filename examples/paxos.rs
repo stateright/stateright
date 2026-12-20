@@ -357,7 +357,7 @@ fn can_model_paxos() {
     assert_eq!(checker.unique_state_count(), 16_668);
 }
 
-fn main() -> Result<(), pico_args::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     use stateright::actor::spawn;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -429,15 +429,13 @@ fn main() -> Result<(), pico_args::Error> {
             println!(
                 "Exploring state space for Single Decree Paxos with {client_count} clients on {address}."
             );
-            PaxosModelCfg {
+            let model = PaxosModelCfg {
                 client_count,
                 server_count: 3,
                 network,
             }
-            .into_model()
-            .checker()
-            .threads(threads)
-            .serve(address);
+            .into_model();
+            model.explore(address)?;
         }
         Some("spawn") => {
             let port = 3000;

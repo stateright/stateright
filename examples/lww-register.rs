@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 use stateright::{
-    CheckerBuilder, Model,
+    Model,
     actor::{Actor, ActorModel, Id, spawn},
     report::WriteReporter,
     util::HashableHashMap,
@@ -150,15 +150,15 @@ impl Actor for LwwActor {
     }
 }
 
-fn build_checker(num_actors: usize) -> CheckerBuilder<ActorModel<LwwActor>> {
+fn build_model(num_actors: usize) -> ActorModel<LwwActor> {
     let nodes: Vec<_> = (0..num_actors).map(Id::from).collect();
-    let mut checker_builder = ActorModel::new((), ());
+    let mut model = ActorModel::new((), ());
     for _ in 0..num_actors {
-        checker_builder = checker_builder.actor(LwwActor {
+        model = model.actor(LwwActor {
             peers: nodes.clone(),
         });
     }
-    checker_builder
+    model
         .init_network(stateright::actor::Network::UnorderedNonDuplicating(
             HashableHashMap::new(),
         ))
@@ -181,10 +181,9 @@ fn build_checker(num_actors: usize) -> CheckerBuilder<ActorModel<LwwActor>> {
                 true
             },
         )
-        .checker()
 }
 
-pub fn main() -> Result<(), pico_args::Error> {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     use stateright::Checker;
 
     let mut args = pico_args::Arguments::from_env();
@@ -192,7 +191,8 @@ pub fn main() -> Result<(), pico_args::Error> {
         Some("check") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);
             let depth = args.opt_free_from_str()?.unwrap_or(8);
-            build_checker(client_count)
+            build_model(client_count)
+                .checker()
                 .target_max_depth(depth)
                 .spawn_dfs()
                 .join_and_report(&mut WriteReporter::new(&mut std::io::stdout()));
@@ -205,7 +205,7 @@ pub fn main() -> Result<(), pico_args::Error> {
             println!(
                 "Exploring state space for last-writer-wins register with {client_count} clients on {address}."
             );
-            build_checker(client_count).serve(address);
+            build_model(client_count).explore(address)?;
         }
         Some("spawn") => {
             let port = 3000;

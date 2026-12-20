@@ -142,7 +142,7 @@ fn can_model_single_copy_register() {
     assert_eq!(checker.unique_state_count(), 54);
 }
 
-fn main() -> Result<(), pico_args::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     use stateright::actor::spawn;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -179,15 +179,13 @@ fn main() -> Result<(), pico_args::Error> {
             println!(
                 "Exploring state space for single-copy register with {client_count} clients on {address}."
             );
-            SingleCopyModelCfg {
+            let model = SingleCopyModelCfg {
                 client_count,
                 server_count: 1,
                 network,
             }
-            .into_model()
-            .checker()
-            .threads(threads)
-            .serve(address);
+            .into_model();
+            model.explore(address)?;
         }
         Some("spawn") => {
             let port = 3000;

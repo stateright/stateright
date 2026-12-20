@@ -198,7 +198,7 @@ fn can_model_2pc() {
     checker.assert_properties();
 }
 
-fn main() -> Result<(), pico_args::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -233,10 +233,7 @@ fn main() -> Result<(), pico_args::Error> {
             println!(
                 "Exploring state space for two phase commit with {rm_count} resource managers on {address}."
             );
-            TwoPhaseSys { rms: 0..rm_count }
-                .checker()
-                .threads(threads)
-                .serve(address);
+            TwoPhaseSys { rms: 0..rm_count }.explore(address)?;
         }
         _ => {
             println!("USAGE:");

@@ -134,6 +134,7 @@
 #[warn(anonymous_parameters)]
 #[warn(missing_docs)]
 mod checker;
+pub mod explorer;
 mod has_discoveries;
 mod job_market;
 pub mod report;
@@ -154,7 +155,7 @@ pub mod util;
 /// then you do not need to implement this interface and can instead leverage
 /// [`actor::Actor`] and [`actor::ActorModel`].
 ///
-/// You can instantiate a model [`CheckerBuilder`] by calling [`Model::checker`].
+/// Use [`Model::explore`] to browse paths or [`Model::checker`] to configure a search.
 pub trait Model: Sized {
     /// The type of state upon which this model operates.
     type State;
@@ -262,6 +263,24 @@ pub trait Model: Sized {
         Self::State: Hash + Send + Sync,
     {
         CheckerBuilder::new(self)
+    }
+
+    /// Serves Explorer on the calling thread to browse paths without checking properties.
+    /// See the [`explorer`] module for ways to customize how actions, outcomes,
+    /// and paths appear in the browser.
+    ///
+    /// ```no_run
+    /// # use stateright::Model;
+    /// # let model = ();
+    /// model.explore("localhost:3000")?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    fn explore(&self, address: impl std::net::ToSocketAddrs) -> std::io::Result<()>
+    where
+        Self::Action: Debug + Clone + PartialEq,
+        Self::State: Debug + Hash + Clone + PartialEq,
+    {
+        explorer::serve(address, self)
     }
 }
 

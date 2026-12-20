@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use std::sync::Arc;
 
-fn main() -> Result<(), pico_args::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = pico_args::Arguments::from_env();
 
@@ -49,15 +49,7 @@ fn main() -> Result<(), pico_args::Error> {
         }
 
         Some("explore") => {
-            let checker = model
-                .property(Expectation::Eventually, "success", |_, state| {
-                    state.actor_states.iter().any(state_filter_success)
-                })
-                .checker()
-                .threads(threads)
-                .target_max_depth(30); // To ensure termination of the checker, since the state space is very loosely bounded.
-
-            checker.serve("0:3000");
+            model.explore("0:3000")?;
         }
 
         _ => {

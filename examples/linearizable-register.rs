@@ -320,7 +320,7 @@ fn can_model_linearizable_register() {
     assert_eq!(checker.unique_state_count(), 544);
 }
 
-fn main() -> Result<(), pico_args::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     use stateright::actor::spawn;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -357,15 +357,13 @@ fn main() -> Result<(), pico_args::Error> {
             println!(
                 "Exploring state space for linearizable register with {client_count} clients on {address}."
             );
-            AbdModelCfg {
+            let model = AbdModelCfg {
                 client_count,
                 server_count: 3,
                 network,
             }
-            .into_model()
-            .checker()
-            .threads(threads)
-            .serve(address);
+            .into_model();
+            model.explore(address)?;
         }
         Some("spawn") => {
             let port = 3000;

@@ -2,9 +2,7 @@
 
 mod bfs;
 mod dfs;
-mod explorer;
 mod liveness;
-mod on_demand;
 mod path;
 mod representative;
 mod rewrite;
@@ -14,7 +12,7 @@ mod visitor;
 
 use crate::has_discoveries::HasDiscoveries;
 use crate::report::{ReportData, ReportDiscovery, Reporter};
-use crate::{Expectation, Fingerprint, Model, Property};
+use crate::{Expectation, Model, Property};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
@@ -29,12 +27,6 @@ pub use rewrite::*;
 pub use rewrite_plan::*;
 pub use simulation::{Chooser, UniformChooser};
 pub use visitor::*;
-
-#[derive(Clone, Copy)]
-pub(crate) enum ControlFlow {
-    CheckFingerprint(Fingerprint),
-    RunToCompletion,
-}
 
 /// The classification of a property discovery.
 pub enum DiscoveryClassification {
@@ -88,69 +80,6 @@ impl<M: Model> CheckerBuilder<M> {
         }
     }
 
-    #[allow(clippy::doc_overindented_list_items)]
-    /// Starts a web service for interactively exploring a model ([demo](http://demo.stateright.rs:3000/)).
-    ///
-    /// ![Stateright Explorer screenshot](https://raw.githubusercontent.com/stateright/stateright/master/explorer.png)
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use stateright::{Checker, Model};
-    ///
-    /// #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-    /// enum FizzBuzzAction { Fizz, Buzz, FizzBuzz }
-    /// #[derive(Clone)]
-    /// struct FizzBuzzModel { max: usize }
-    ///
-    /// impl Model for FizzBuzzModel {
-    ///     type State = Vec<(usize, Option<FizzBuzzAction>)>;
-    ///     type Action = Option<FizzBuzzAction>;
-    ///     fn init_states(&self) -> Vec<Self::State> {
-    ///         vec![Vec::new()]
-    ///     }
-    ///     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-    ///         actions.push(
-    ///             if state.len() % 15 == 0 {
-    ///                 Some(FizzBuzzAction::FizzBuzz)
-    ///             } else if state.len() % 5 == 0 {
-    ///                 Some(FizzBuzzAction::Buzz)
-    ///             } else if state.len() % 3 == 0 {
-    ///                 Some(FizzBuzzAction::Fizz)
-    ///             } else {
-    ///                 None
-    ///             });
-    ///     }
-    ///     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
-    ///         let mut state = state.clone();
-    ///         state.push((state.len(), action));
-    ///         Some(state)
-    ///     }
-    ///     fn within_boundary(&self, state: &Self::State) -> bool {
-    ///         state.len() <= self.max
-    ///     }
-    /// }
-    ///
-    /// let _ = FizzBuzzModel { max: 30 }.checker().serve("localhost:3000");
-    /// ```
-    ///
-    /// # API
-    ///
-    /// - `GET /` returns a web browser UI as HTML.
-    /// - `GET /.status` returns information about the model checker status.
-    /// - `GET /.states` returns available initial states and their indices.
-    /// - `GET /.states/{init_state_index}/{action_index1}/{action_index2}/...` follows the specified
-    ///    path of action indices and returns available actions with resulting states and their indices.
-    /// - `GET /.states/.../{invalid-index}` returns 404.
-    pub fn serve(self, addresses: impl std::net::ToSocketAddrs) -> std::sync::Arc<impl Checker<M>>
-    where
-        M: 'static + Model + Send + Sync,
-        M::Action: Debug + Send + Sync + Clone + PartialEq,
-        M::State: Debug + Hash + Send + Sync + Clone + PartialEq,
-    {
-        explorer::serve(self, addresses)
-    }
-
     /// Spawns a breadth-first search model checker. This traversal strategy uses more memory than
     /// [`CheckerBuilder::spawn_dfs`] but will find the shortest [`Path`] to each discovery if
     /// checking is single threaded (the default behavior, which [`CheckerBuilder::threads`]
@@ -167,23 +96,6 @@ impl<M: Model> CheckerBuilder<M> {
         M::Action: Clone + PartialEq,
     {
         bfs::BfsChecker::spawn(self)
-    }
-
-    /// Spawns an on-demand model checker. This traversal strategy doesn't compute any states until
-    /// it is asked to, useful for lightweight exploration. Internally the exploration strategy is
-    /// very similar to that of [`CheckerBuilder::spawn_bfs`].
-    ///
-    /// This call does not block the current thread. Call [`Checker::join`] to block until checking
-    /// completes.
-    #[must_use = "Checkers run on background threads. \
-                  Consider calling join() or report(...), for example."]
-    pub fn spawn_on_demand(self) -> impl Checker<M>
-    where
-        M: Model + Send + Sync + 'static,
-        M::State: Hash + Send + Sync + Clone + PartialEq + 'static,
-        M::Action: Clone + PartialEq,
-    {
-        on_demand::OnDemandChecker::spawn(self)
     }
 
     /// Spawns a depth-first search model checker. This traversal strategy uses dramatically less
@@ -299,16 +211,6 @@ impl<M: Model> CheckerBuilder<M> {
 pub trait Checker<M: Model> {
     /// Returns a reference to this checker's [`Model`].
     fn model(&self) -> &M;
-
-    /// Asks the checker to check the given fingerprint if not done already.
-    fn check_fingerprint(&self, _fingerprint: Fingerprint) {
-        // nothing to do for most cases
-    }
-
-    /// Asks the checker to run to completion, no longer waiting for fingerprints.
-    fn run_to_completion(&self) {
-        // nothing to do for most cases
-    }
 
     /// Indicate how many states have been generated including repeats. Always greater than or
     /// equal to [`Checker::unique_state_count`].
@@ -694,6 +596,29 @@ mod test_eventually_property_checker {
     use super::falsifies;
     use crate::test_util::dgraph::DGraph;
     use crate::{Checker, Model, Path, Property};
+
+    #[test]
+    fn depth_limit_does_not_cause_an_eventuality_violation() {
+        fn check_cutoff<C: Checker<DGraph>>(
+            spawn: impl FnOnce(crate::CheckerBuilder<DGraph>) -> C,
+        ) {
+            let (recorder, visited) = crate::StateRecorder::new_with_accessor();
+            let builder = DGraph::with_property(Property::eventually("reach 3", |_, s| *s == 3))
+                .with_path(vec![0, 1, 2, 3])
+                .checker()
+                .target_max_depth(3)
+                .visitor(recorder);
+            let completed = spawn(builder).join();
+
+            // The root has depth 1, so state 2 reaches the cutoff before it is visited.
+            assert_eq!(visited(), vec![0, 1]);
+            assert_eq!(completed.max_depth(), 3);
+            completed.assert_no_discovery("reach 3");
+        }
+
+        check_cutoff(crate::CheckerBuilder::spawn_bfs);
+        check_cutoff(crate::CheckerBuilder::spawn_dfs);
+    }
 
     fn eventually_odd() -> Property<DGraph> {
         Property::eventually("odd", |_, s| s % 2 == 1)
@@ -1152,17 +1077,6 @@ mod test_reachable_property_checker {
             .spawn_simulation(0, crate::UniformChooser)
             .join()
             .assert_properties();
-    }
-
-    #[test]
-    #[should_panic(expected = "always_reachable requires BFS or DFS")]
-    fn on_demand_cannot_assert_skipped_reachability() {
-        let checker = zero_becomes_unreachable().checker().spawn_on_demand();
-        checker.run_to_completion();
-        while !checker.is_done() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        checker.assert_no_discovery("zero");
     }
 
     #[test]

@@ -492,7 +492,7 @@ impl RaftModelCfg {
     }
 }
 
-fn main() -> Result<(), pico_args::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -525,14 +525,12 @@ fn main() -> Result<(), pico_args::Error> {
                 .opt_free_from_str()?
                 .unwrap_or(Network::new_unordered_nonduplicating([]));
             println!("Exploring state space for Raft with {server_count} servers on {address}.");
-            RaftModelCfg {
+            let model = RaftModelCfg {
                 server_count,
                 network,
             }
-            .into_model()
-            .checker()
-            .threads(threads)
-            .serve(address);
+            .into_model();
+            model.explore(address)?;
         }
         _ => {
             println!("USAGE:");

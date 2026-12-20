@@ -196,7 +196,7 @@ impl Model for State {
     }
 }
 
-fn main() -> Result<(), pico_args::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -233,10 +233,7 @@ fn main() -> Result<(), pico_args::Error> {
             println!(
                 "Exploring the state space of increment_lock with {thread_count} threads on {address}."
             );
-            State::new(thread_count)
-                .checker()
-                .threads(threads)
-                .serve(address);
+            State::new(thread_count).explore(address)?;
         }
         _ => {
             println!("USAGE:");

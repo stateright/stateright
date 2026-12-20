@@ -1,138 +1,5 @@
-/// Represents the checker status. Reloads periodically until checking completes.
-function Status({done, state_count, unique_state_count, max_depth, model, properties, recent_path}) {
-    let status = this;
-
-    status.stateCount = state_count.toLocaleString();
-    status.uniqueStateCount = unique_state_count.toLocaleString();
-    status.maxDepth = max_depth.toLocaleString();
-    status.model = model.replace(/[0-9A-Za-z_]+::/g, '');
-    status.progress = 'Done';
-    if (!done) {
-        status.progress = (recent_path || '').length < 100
-            ? recent_path
-            : recent_path.substring(0, 99 - 3) + '...';
-    }
-    status.properties = properties.map((p) => {
-        return getProperty(p, done)
-    });
-    status.recentPath = recent_path;
-}
-
-/// Placeholder status.
-Status.LOADING = new Status({
-    done: 'loading...',
-    state_count: 'loading...',
-    unique_state_count: 'loading...',
-    max_depth: 'loading...',
-    model: 'loading...',
-    properties: [],
-    recent_path: 'loading...',
-});
-
-function getProperty(p, done) {
-    let expectation = p[0];
-    let discoveryPath = p[2];
-    return {
-        expectation,
-        name: p[1],
-        discoveryPath,
-        summary: (() => {
-            if (discoveryPath) {
-                switch (expectation) {
-                    case 'Always':
-                        return '⚠️ Counterexample found: ';
-                    case 'Sometimes':
-                        return '✅ Example found: ';
-                    case 'Eventually':
-                    case 'Reachable':
-                        return '⚠️ Counterexample found: ';
-                    default:
-                        throw new Error(`Invalid expectation ${expectation}.`);
-                }
-            } else {
-                if (expectation === 'Reachable') {
-                    return 'ℹ️ Not checked (use BFS or DFS): ';
-                }
-                if (!done) {
-                    return '🔎 Searching: '
-                }
-                ;
-                switch (expectation) {
-                    case 'Always':
-                        return '✅ Safety holds: ';
-                    case 'Sometimes':
-                        return '⚠️ Example not found: ';
-                    case 'Eventually':
-                        return '✅ Liveness holds: ';
-                    default:
-                        throw new Error(`Invalid expectation ${expectation}.`);
-                }
-            }
-        })(),
-    };
-}
-
-function getPropertyForState(p, path) {
-    let expectation = p[0];
-    let discoveryPath = p[2];
-    if (discoveryPath) {
-        const dp = `/${discoveryPath}`
-        console.log(dp, path)
-        const prefixOrSuffix = dp.indexOf(path) === 0 || path.indexOf(dp) === 0
-        if (!prefixOrSuffix) {
-            discoveryPath = ""
-        }
-    }
-
-    const [icon, summary] = (() => {
-        if (discoveryPath) {
-            if (discoveryPath.length + 1 < path.length) {
-                // state after discovery
-                return ['⬆️', ''];
-            } else if (discoveryPath.length + 1 > path.length) {
-                // state before discovery
-                return ['⬇️', ''];
-            } else {
-                switch (expectation) {
-                    case 'Always':
-                        return ['⚠️', ' Counterexample found: '];
-                    case 'Sometimes':
-                        return ['✅', ' Example found: '];
-                    case 'Eventually':
-                    case 'Reachable':
-                        return ['⚠️', ' Counterexample found: '];
-                    default:
-                        throw new Error(`Invalid expectation ${expectation}.`);
-                }
-            }
-        } else {
-            switch (expectation) {
-                case 'Always':
-                    return ['✅', ' Safety holds: '];
-                case 'Sometimes':
-                    return ['⚠️', ' Example not found: '];
-                case 'Eventually':
-                    return ['✅', ' Liveness holds: '];
-                case 'Reachable':
-                    return ['ℹ️', ' Not checked (use BFS or DFS): '];
-                default:
-                    throw new Error(`Invalid expectation ${expectation}.`);
-            }
-        }
-    })()
-
-    return {
-        expectation,
-        name: p[1],
-        discoveryPath,
-        summary,
-        icon,
-    };
-}
-
-
 /// Represents a model step. Only loads next steps on demand.
-function Step({action, outcome, state, actionIndex, properties, prevStep, svg}) {
+function Step({action, outcome, state, actionIndex, prevStep, svg}) {
     let step = this;
 
     step.action = action || `Init ${actionIndex !== undefined ? actionIndex : 'unknown'}`;
@@ -143,13 +10,6 @@ function Step({action, outcome, state, actionIndex, properties, prevStep, svg}) 
     step.prevStep = prevStep;
 
     step.path = prevStep && actionIndex !== undefined ? prevStep.path + '/' + actionIndex : '';
-
-    step.properties = properties.map((p) => {
-        return getPropertyForState(p, step.path)
-    });
-    step.icons = step.properties.map((p) => {
-        return p.icon
-    }).join(' ')
 
     step.pathSteps = () => (prevStep ? prevStep.pathSteps() : []).concat([step]);
     step.nextSteps = ko.observableArray();
@@ -187,7 +47,6 @@ function Step({action, outcome, state, actionIndex, properties, prevStep, svg}) 
                     state: nextStep.state,
                     svg: nextStep.svg,
                     actionIndex: nextStep.actionIndex,
-                    properties: nextStep.properties,
                     prevStep: step,
                 }));
             })
@@ -207,7 +66,6 @@ Step.PRE_INIT = new Step({
     action: 'Pre-init',
     state: 'No state selected',
     actionIndex: undefined,
-    properties: [],
     prevStep: null,
 });
 
@@ -219,8 +77,6 @@ function App() {
     app.farthestStep = ko.observable(Step.PRE_INIT);
     app.isCompact = ko.observable(false);
     app.isCompleteState = ko.observable(false);
-    app.showPerStateProperties = ko.observable(false);
-    app.showCurrentStateProperties = ko.observable(false);
     app.isSameStateAsSelected = (step) => step.state == app.selectedStep().state;
     app.onKeyDown = (data, ev) => {
         switch (ev.keyCode) {
@@ -242,22 +98,13 @@ function App() {
                 return true;
         }
     };
-    app.status = ko.observable(Status.LOADING);
+    app.model = ko.observable('Loading…');
 
     window.onhashchange = prepareView;
     window.onhashchange();
-    refreshStatus();
-
-    async function refreshStatus() {
-        console.log('Refreshing status.');
-        let response = await fetch('/.status');
-        let json = await response.json();
-        console.log({json});
-        app.status(new Status(json));
-        if (!json.done) {
-            setTimeout(refreshStatus, 5000);
-        }
-    }
+    fetch('/.status')
+        .then(response => response.json())
+        .then(({model}) => app.model(model.replace(/[0-9A-Za-z_]+::/g, '')));
 
     async function prepareView() {
         let hash = window.location.hash;
@@ -306,12 +153,6 @@ function App() {
             }
         }
     }
-}
-
-async function runToCompletion() {
-    console.log("continuing checker");
-    let response = await fetch('/.runtocompletion', {method: 'POST'});
-    console.log(response);
 }
 
 window.app = new App();

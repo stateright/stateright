@@ -19,81 +19,8 @@
     </header>
     <main class="main-flex">
         <nav class="main-flex-left">
-            <div class="heading-with-controls">
-            <h2>Status</h2>
-            <button type="submit" onclick="runToCompletion()">Run to completion</button>
-            </div>
-            <ul data-bind="with: status">
-                <li>
-                    <label>Model:</label>
-                    <span data-bind="text: model">MODEL</span>
-                </li>
-                <li>
-                    <label>States:</label>
-                    <span data-bind="text: stateCount">STATE COUNT</span>
-                </li>
-                <li>
-                    <label>Unique States:</label>
-                    <span data-bind="text: uniqueStateCount">UNIQUE STATE COUNT</span>
-                </li>
-                <li>
-                    <label>Max Depth:</label>
-                    <span data-bind="text: maxDepth">MAX DEPTH</span>
-                </li>
-                <li>
-                    <label>Progress:</label>
-                    <span data-bind="text: progress,
-                                     attr: {title: 'Recent path: ' + recentPath}">PROGRESS</span>
-                </li>
-            </ul>
-
-            <div class="heading-with-controls">
-                <h2>Properties</h2>
-                <label>
-                    <input type="checkbox" data-bind="checked: showCurrentStateProperties" />
-                    Current state?
-                </label>
-                <label>
-                    <input type="checkbox" data-bind="checked: showPerStateProperties" />
-                    Per-state?
-                </label>
-            </div>
-
-            <h3>Global</h3>
-            <ul data-bind="foreach: {
-                                                data: status().properties,
-                                                as: 'p',
-                                                noChildContext: true,
-                                              }">
-                <li>
-                    <!-- ko if: p.discoveryPath -->
-                        <b data-bind="text: p.summary">SUMMARY</b>
-                        <a class="font-code" href="#"
-                           data-bind="attr: {href: '#/steps/' + p.discoveryPath},
-                                      text: p.expectation + ' ' + p.name">PROPERTY</a>
-                    <!-- /ko -->
-                    <!-- ko if: !p.discoveryPath -->
-                        <b data-bind="text: p.summary">SUMMARY</b>
-                        <span class="font-code"
-                              data-bind="text: p.expectation + ' ' + p.name">PROPERTY</span>
-                    <!-- /ko -->
-                </li>
-            </ul>
-
-            <!-- ko if: showCurrentStateProperties -->
-            <h3>Current state</h3>
-            <ul data-bind="foreach: {
-                                                data: selectedStep().properties,
-                                                as: 'p',
-                                                noChildContext: true,
-                                              }">
-                <li>
-                    <b data-bind="text: p.icon + ' ' + p.summary">SUMMARY</b>
-                    <span class="font-code"
-                          data-bind="text: p.expectation + ' ' + p.name">PROPERTY</span>
-                </li>
-            </ul>
-            <!-- /ko -->
+            <h2>Model</h2>
+            <p data-bind="text: model"></p>
 
             <h2>Path of Actions</h2>
             <ol class="path-list" data-bind="foreach: farthestStep().pathSteps()">
@@ -105,7 +32,7 @@
                                     'is-same-state': $data != $root.selectedStep()
                                                   && $root.isSameStateAsSelected($data)
                                   },
-                                  text: ($root.showPerStateProperties() ? $data.icons + ' ' : '') + $data.action">PREV</a>
+                                  text: $data.action">PREV</a>
                 </li>
             </ol>
 
@@ -121,7 +48,7 @@
                                     'is-ignored': $data.isIgnored,
                                     'is-same-state': $root.isSameStateAsSelected($data),
                                   },
-                                  text: ($root.showPerStateProperties() ? $data.icons + ' ' : '') + $data.action">NEXT</a>
+                                  text: $data.action">NEXT</a>
                 </li>
             </ul>
         </nav>

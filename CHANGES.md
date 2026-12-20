@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+- Use `model.explore(address)?;` instead of
+  `model.checker().serve(address)` to browse a model in Explorer.
+  Explorer temporarily supports manual browsing only. Run BFS or DFS
+  separately to check properties.
+- Removed `CheckerBuilder::spawn_on_demand`, `Checker::check_fingerprint`,
+  and `Checker::run_to_completion`.
+
 ## 0.31.0
 
 Andrew Jeffery <dev@jeffas.io>
