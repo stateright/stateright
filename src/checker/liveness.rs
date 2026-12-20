@@ -1,18 +1,18 @@
 //! Private module for selective re-export.
 
 use super::CheckContext;
-use crate::checker::Discovery;
+use crate::checker::{Discovery, StopReason};
 use crate::{Expectation, Fairness, Fingerprint, HasDiscoveries, Model, Predicate, fingerprint};
 use dashmap::DashMap;
 use id_set::IdSet;
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-/// Checks `eventually` properties on a thread of its own, as finding a path that never satisfies
-/// one requires a sequential search.
+/// Search for temporal counterexamples sequentially on a dedicated worker.
 pub(super) fn spawn<'s, M>(
     workers: &mut super::WorkerGroup<'_, 's>,
     context: &'s CheckContext<'_, '_, M>,
@@ -28,38 +28,62 @@ pub(super) fn spawn<'s, M>(
         let model = context.model;
         let properties = context.spec.properties;
         let fairness = context.spec.assuming;
-        let stop = |count: usize| {
-            context.shutdown.stopped()
-                || target_state_count.is_some_and(|t| t.get() <= count)
-                || finish_when.matches(&discoveries.iter().map(|r| *r.key()).collect(), properties)
-        };
         for property in properties {
+            // A bounded search can still find a counterexample, but it
+            // cannot establish absence if it skipped an expansion.
+            let outcome = Cell::new(Ok(()));
+            let stop = |count: usize| {
+                let why = if let Some(reason) = context.shutdown.interruption() {
+                    reason
+                } else if target_state_count.is_some_and(|t| t.get() <= count) {
+                    StopReason::StateLimit
+                } else if finish_when
+                    .matches(&discoveries.iter().map(|r| *r.key()).collect(), properties)
+                {
+                    StopReason::FinishWhen
+                } else {
+                    return false;
+                };
+                outcome.set(Err(why));
+                true
+            };
+            let cutoff = |depth: usize| {
+                if target_max_depth.is_some_and(|limit| depth >= limit.get()) {
+                    outcome.set(Err(StopReason::DepthLimit));
+                    true
+                } else {
+                    false
+                }
+            };
             let discovery = match property.expectation {
                 Expectation::Eventually => counterexample(
                     model,
                     property.trigger,
                     property.condition,
                     fairness,
-                    target_max_depth,
+                    &cutoff,
                     &stop,
                 ),
-                Expectation::Reachable => trap(model, property.condition, target_max_depth, &stop),
+                Expectation::Reachable => trap(model, property.condition, &cutoff, &stop),
                 _ => continue,
             };
             if let Some(discovery) = discovery {
                 discoveries.insert(property.name, discovery);
+            } else {
+                context.temporal.lock().insert(property.name, outcome.get());
             }
         }
     });
 }
 
-/// Finds the action indices of a shortest path to a state from which no path reaches one satisfying
-/// `condition`, searching breadth first, then back from the states that satisfy it. A state the
-/// search stops at, past `target_max_depth`, counts as reaching it.
+/// Finds a shortest path to a state from which `condition` can never be reached.
+/// After searching breadth first, work backwards from states satisfying `condition`
+/// and from states at the depth cutoff. An unexplored continuation might satisfy
+/// `condition`, so we cannot declare any state that reaches the cutoff trapped.
 fn trap<M>(
     model: &M,
     condition: Predicate<'_, M::State>,
-    target_max_depth: Option<NonZeroUsize>,
+    cutoff: &dyn Fn(usize) -> bool,
     stop: &dyn Fn(usize) -> bool,
 ) -> Option<Discovery>
 where
@@ -97,7 +121,7 @@ where
         if id % 1024 == 0 && stop(id) {
             return None;
         }
-        if target_max_depth.is_some_and(|d| depth >= d.get()) {
+        if cutoff(depth) {
             nodes[id].reaches = true;
             continue;
         }
@@ -168,7 +192,7 @@ fn counterexample<M>(
     trigger: Option<Predicate<'_, M::State>>,
     condition: Predicate<'_, M::State>,
     fairness: &[Fairness<'_, M::Action>],
-    target_max_depth: Option<NonZeroUsize>,
+    cutoff: &dyn Fn(usize) -> bool,
     stop: &dyn Fn(usize) -> bool,
 ) -> Option<Discovery>
 where
@@ -195,7 +219,7 @@ where
             if count % 1024 == 0 && stop(count) {
                 return None;
             }
-            if target_max_depth.is_none_or(|d| path.len() < d.get()) {
+            if !cutoff(path.len()) {
                 model.actions(&state, &mut actions);
                 for (a, action) in actions.drain(..).enumerate() {
                     if let Some(t) = model.next_state(&state, action) {
@@ -224,7 +248,7 @@ where
                 let n = nodes.len();
                 ids.insert(fp, n);
                 let (mut enabled, mut todo) = (IdSet::new(), Vec::new());
-                if target_max_depth.is_none_or(|d| path.len() < d.get()) {
+                if !cutoff(path.len()) {
                     let mut ends = true;
                     model.actions(&state, &mut actions);
                     for (a, action) in actions.drain(..).enumerate() {

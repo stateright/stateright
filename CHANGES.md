@@ -14,7 +14,17 @@
   Replace `model.checker().spawn_bfs().join()` with `model.check(&spec)`.
   Breadth-first search, depth-first search, and simulation each
   default to one search worker. Use `parallel()` to run with more workers.
+- `Report::verdict` distinguishes satisfied, violated, and unknown
+  properties. `Report::status` indicates whether a completed search was
+  exhaustive, conclusive, or incomplete.
+- `assert_properties()` and `assert_no_discovery(name)` now panic when
+  the search hasn't established the requested result.
+- Previously, `assert_properties()` could pass after a simulation found
+  no counterexample to an invariant. The verdict is now `Unknown` in
+  that case. A simulation can still disprove an invariant by finding a
+  counterexample or satisfy a `sometimes` property by finding an example.
 - Use `check_with_reporter` to observe progress on the calling thread.
+  Progress callbacks receive a `&Report` with the current verdicts.
   The default interval is one second. Return `ControlFlow::Break(())`
   to stop early. Pass `WriteReporter::stdout()` to print progress and
   final results automatically, even when the check finishes between updates.

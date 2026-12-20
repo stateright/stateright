@@ -1,6 +1,6 @@
 //! Private module for selective re-export.
 
-use crate::checker::{CheckContext, Discovery, Expectation, Path, Run, falsifies};
+use crate::checker::{CheckContext, Discovery, Expectation, Path, Run, StopReason, falsifies};
 use crate::{CheckerVisitor, Model, Property, fingerprint};
 use dashmap::DashMap;
 use rand::RngExt;
@@ -125,7 +125,8 @@ impl SimulationRun {
                 // FIXME: use a reproducible rng, one that will not change over versions.
                 let mut rng = StdRng::seed_from_u64(seed);
                 loop {
-                    if context.shutdown.stopped() {
+                    if let Some(reason) = context.shutdown.interruption() {
+                        context.skip(reason);
                         log::debug!("{t}: Got shutdown signal.");
                         break;
                     }
@@ -138,25 +139,31 @@ impl SimulationRun {
                         &discoveries,
                         &visitor,
                         target_max_depth,
+                        target_state_count,
                         &max_depth,
                         symmetry,
                     );
 
-                    // Check whether we have found everything.
-                    // All threads should reach this check and have the same result,
-                    // leading them all to shut down together.
-                    if finish_when.matches(
+                    if context.shutdown.stopped() {
+                        continue;
+                    }
+                    if target_state_count
+                        .is_some_and(|t| t.get() <= state_count.load(Ordering::Relaxed))
+                    {
+                        context.skip(StopReason::StateLimit);
+                        return;
+                    }
+                    if context.spec.properties.is_empty() {
+                        if target_state_count.is_none() {
+                            context.skip(StopReason::Simulation);
+                            return;
+                        }
+                    } else if finish_when.matches(
                         &discoveries.iter().map(|r| *r.key()).collect(),
                         context.spec.properties,
                     ) {
-                        log::debug!("{t}: Discovery complete. Shutting down...");
+                        context.skip(StopReason::FinishWhen);
                         return;
-                    }
-                    if let Some(target_state_count) = target_state_count {
-                        if target_state_count.get() <= state_count.load(Ordering::Relaxed) {
-                            log::debug!("{t}: Reached target state count. Shutting down...");
-                            return;
-                        }
                     }
 
                     seed = rng.random();
@@ -181,6 +188,7 @@ impl SimulationRun {
         discoveries: &DashMap<&'static str, Discovery>,
         visitor: &Option<Arc<dyn CheckerVisitor<M> + Send + Sync>>,
         target_max_depth: Option<NonZeroUsize>,
+        target_state_count: Option<NonZeroUsize>,
         global_max_depth: &AtomicUsize,
         symmetry: Option<fn(&M::State) -> M::State>,
     ) where
@@ -226,7 +234,10 @@ impl SimulationRun {
             return;
         }
         'outer: loop {
-            if context.shutdown.stopped() {
+            if context.shutdown.stopped()
+                || target_state_count
+                    .is_some_and(|limit| state_count.load(Ordering::Relaxed) >= limit.get())
+            {
                 return;
             }
             if action_path.len() - 1 > current_max_depth {
@@ -245,6 +256,9 @@ impl SimulationRun {
                         action_path.len() - 1
                     );
                     // return not break here as we do not know if this is terminal.
+                    if properties.is_empty() && target_state_count.is_none() {
+                        context.skip(StopReason::DepthLimit);
+                    }
                     log::trace!("Reached max depth");
                     return;
                 }
@@ -319,8 +333,7 @@ impl SimulationRun {
                         expectation: Expectation::Reachable,
                         ..
                     } => {
-                        // Only the BFS and DFS checkers check these.
-                        is_awaiting_discoveries = true;
+                        unreachable!("Simulator rejects always_reachable before starting workers")
                     }
                     Property {
                         expectation: Expectation::Eventually,
@@ -456,7 +469,8 @@ mod test {
     use crate::test_util::dgraph::DGraph;
     use crate::test_util::linear_equation_solver::*;
     use crate::{
-        Fairness, PathRecorder, Progress, ProgressReporter, Report, Simulator, Specification,
+        Fairness, PathRecorder, ProgressReporter, Report, Simulator, Specification, StateRecorder,
+        Status, Verdict,
     };
     use std::{ops::ControlFlow, thread, time::Duration};
 
@@ -542,68 +556,94 @@ mod test {
     }
 
     #[test]
-    fn can_discover_a_loop_after_a_leads_to_trigger() {
-        let odd = || Property::leads_to("odd", &|s| *s == 2, &|s| s % 2 == 1);
-        let graph = DGraph::default().with_path(vec![1, 2, 4, 2]);
-        let path = Simulator::default()
-            .check(&graph, &Specification::new(&[odd()]), 0, UniformChooser)
-            .discovery("odd")
-            .unwrap();
-        assert_eq!(
-            (path.loop_start(), path.into_states()),
-            (Some(1), vec![1, 2, 4, 2])
+    #[should_panic(expected = "Cannot verify \"zero\": always_reachable requires BFS or DFS")]
+    fn simulation_rejects_always_reachable_properties() {
+        Simulator::default().target_state_count(4).check(
+            &DGraph::default().with_path(vec![0, 1]),
+            &Specification::new(&[Property::always_reachable("zero", &|s| *s == 0)]),
+            0,
+            UniformChooser,
         );
-        // The cycle passes 1 before reaching the trigger.
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot verify \"zero\": always_reachable requires BFS or DFS")]
+    fn rejects_a_mixed_specification_before_visiting_or_reporting() {
+        let properties = [
+            Property::sometimes("initial", &|s| *s == 0),
+            Property::always_reachable("zero", &|s| *s == 0),
+        ];
+        Simulator::default()
+            .visitor(|_: Path<u8, u8>| panic!("unexpected visit"))
+            .check_with_reporter(
+                &DGraph::default().with_path(vec![0, 1]),
+                &Specification::new(&properties),
+                0,
+                UniformChooser,
+                |_: &Report<'_, DGraph>| panic!("unexpected progress update"),
+            );
+    }
+
+    const ANSWER: Specification<u8, u8> =
+        Specification::new(&[Property::leads_to("answer", &|s| *s == 2, &|s| *s == 1)]);
+
+    #[test]
+    fn detects_a_leads_to_violation_when_the_response_precedes_the_cycle() {
+        let graph = DGraph::default().with_path(vec![1, 2, 4, 2]);
+        for simulator in [
+            Simulator::default(),
+            Simulator::<DGraph>::default().symmetry_fn(|s| *s),
+        ] {
+            let report = simulator
+                .target_state_count(4)
+                .check(&graph, &ANSWER, 0, ChooseFirst);
+            assert_eq!(report.verdict("answer"), Verdict::Violated);
+            let path = report.assert_any_discovery("answer");
+            assert_eq!(path.loop_start(), Some(1));
+            assert_eq!(path.into_states(), vec![1, 2, 4, 2]);
+        }
+    }
+
+    #[test]
+    fn finds_no_leads_to_violation_when_the_response_recurs_in_the_cycle() {
         let graph = DGraph::default().with_path(vec![0, 1, 2, 4, 0]);
-        Simulator::default()
-            .target_state_count(1_000)
-            .check(&graph, &Specification::new(&[odd()]), 0, UniformChooser)
-            .assert_no_discovery("odd");
-    }
-
-    #[test]
-    fn symmetry_checks_the_entire_leads_to_cycle() {
-        let check = |states| {
-            let graph = DGraph::default().with_path(states);
-            Simulator::default()
-                .symmetry_fn(|s| *s)
-                .target_state_count(10)
-                .check(
-                    &graph,
-                    &Specification::new(&[Property::leads_to("answer", &|s| *s == 2, &|s| {
-                        *s == 1
-                    })]),
-                    0,
-                    ChooseFirst,
-                )
-                .discovery("answer")
-        };
-        // Each request at 2 is answered at 1 on the next lap.
-        assert!(check(vec![0, 1, 2, 0]).is_none());
-        // An answer in the prefix alone does not satisfy a recurring request.
-        let path = check(vec![1, 2, 0, 2]).unwrap();
-        assert_eq!(path.loop_start(), Some(1));
-        assert_eq!(path.into_states(), vec![1, 2, 0, 2]);
-    }
-
-    #[test]
-    fn a_response_before_the_trigger_counts_on_a_reduced_cycle() {
-        // States 0 and 3 are interchangeable. Both lead to the response at 1.
-        let graph = DGraph::default().with_path(vec![0, 1, 2, 3, 1]);
-        Simulator::default()
-            .symmetry_fn(|s| s % 3)
-            .target_state_count(10)
-            .check(
+        for simulator in [
+            Simulator::default(),
+            Simulator::<DGraph>::default().symmetry_fn(|s| *s),
+        ] {
+            let (visitor, visited) = StateRecorder::new_with_accessor();
+            let report = simulator.visitor(visitor).target_state_count(5).check(
                 &graph,
-                &Specification::new(&[Property::leads_to("answer", &|s| *s == 2, &|s| *s == 1)]),
+                &ANSWER,
                 0,
                 ChooseFirst,
-            )
-            .assert_no_discovery("answer");
+            );
+            // The closing state is not visited again. The last 0 starts the next run.
+            assert_eq!(visited(), vec![0, 1, 2, 4, 0]);
+            assert_eq!(report.verdict("answer"), Verdict::Unknown);
+        }
     }
 
     #[test]
-    fn a_pending_trigger_does_not_hide_an_independent_eventually_failure() {
+    fn checks_leads_to_on_symmetry_reduced_cycles() {
+        // States 0 and 3 are interchangeable. Only the first cycle includes 1.
+        let simulator = Simulator::<DGraph>::default()
+            .symmetry_fn(|s| s % 3)
+            .target_state_count(5);
+        let graph = DGraph::default().with_path(vec![0, 1, 2, 3, 1]);
+        let report = simulator.check(&graph, &ANSWER, 0, ChooseFirst);
+        assert_eq!(report.verdict("answer"), Verdict::Unknown);
+
+        let graph = DGraph::default().with_path(vec![1, 0, 2, 3, 2]);
+        let report = simulator.check(&graph, &ANSWER, 0, ChooseFirst);
+        assert_eq!(report.verdict("answer"), Verdict::Violated);
+        let path = report.assert_any_discovery("answer");
+        assert_eq!(path.loop_start(), None);
+        assert_eq!(path.into_states(), vec![1, 0, 2, 3]);
+    }
+
+    #[test]
+    fn detects_both_leads_to_and_eventually_violations() {
         // The representative repeats at 2, before the concrete cycle closes.
         let graph = DGraph::default().with_path(vec![0, 2, 0]);
         let report = Simulator::default()
@@ -623,69 +663,60 @@ mod test {
     }
 
     #[test]
-    fn ignores_loops_that_are_unfair() {
-        // 0 and 2 cycle, and both can take the fair move to 1.
+    fn ignores_unfair_loops_with_and_without_identity_symmetry() {
+        // ChooseFirst cycles between 0 and 2, ignoring the enabled move to 3.
         let graph = DGraph::default()
-            .with_path(vec![0, 2, 0, 1])
-            .with_path(vec![2, 1]);
-        Simulator::default()
-            .target_state_count(1_000)
-            .check(
-                &graph,
-                &Specification {
-                    properties: &[Property::eventually("odd", &|s| s % 2 == 1)],
-                    assuming: &[Fairness::weak(&|a| *a == 1)],
-                },
-                0,
-                UniformChooser,
-            )
-            .assert_no_discovery("odd");
-    }
+            .with_path(vec![0, 2, 0, 3])
+            .with_path(vec![2, 3]);
+        let properties = [Property::eventually("done", &|s| *s == 3)];
+        for simulator in [
+            Simulator::default(),
+            Simulator::<DGraph>::default().symmetry_fn(|s| *s),
+        ] {
+            let simulator = simulator.target_state_count(3);
+            let report = simulator.check(&graph, &Specification::new(&properties), 0, ChooseFirst);
+            assert_eq!(report.verdict("done"), Verdict::Violated);
+            let path = report.assert_any_discovery("done");
+            assert_eq!(path.into_states(), vec![0, 2, 0]);
 
-    #[test]
-    fn symmetry_does_not_bypass_fairness() {
-        // Identity symmetry must give the same result as no reduction.
-        let graph = DGraph::default().with_path(vec![0, 0, 1]);
-        Simulator::default()
-            .symmetry_fn(|s| *s)
-            .target_state_count(10)
-            .check(
-                &graph,
-                &Specification {
-                    properties: &[Property::eventually("done", &|s| *s == 1)],
-                    assuming: &[Fairness::weak(&|a| *a == 1)],
-                },
-                0,
-                ChooseFirst,
-            )
-            .assert_no_discovery("done");
+            let spec = Specification {
+                properties: &properties,
+                assuming: &[Fairness::weak(&|a| *a == 3)],
+            };
+            let report = simulator.check(&graph, &spec, 0, ChooseFirst);
+            assert_eq!(report.verdict("done"), Verdict::Unknown);
+        }
     }
 
     #[test]
     fn equivalent_states_alone_do_not_establish_a_fair_cycle() {
-        // 0 and 2 are interchangeable. The move to 3 stays enabled at both.
-        let graph = DGraph::default()
-            .with_path(vec![0, 2, 0, 3])
-            .with_path(vec![2, 3]);
-        Simulator::default()
+        let graph = DGraph::default().with_path(vec![0, 2, 0]);
+        let spec = Specification {
+            properties: &[Property::eventually("odd", &|s| s % 2 == 1)],
+            assuming: &[Fairness::weak(&|a| a % 2 == 0)],
+        };
+        // The representative repeats at 2, before the concrete return to 0.
+        let report = Simulator::default()
             .symmetry_fn(|s| s % 2)
-            .target_state_count(10)
-            .check(
-                &graph,
-                &Specification {
-                    properties: &[Property::eventually("done", &|s| *s == 3)],
-                    assuming: &[Fairness::weak(&|a| *a == 3)],
-                },
-                0,
-                ChooseFirst,
-            )
-            .assert_no_discovery("done");
+            .target_state_count(3)
+            .check(&graph, &spec, 0, ChooseFirst);
+        assert_eq!(report.verdict("odd"), Verdict::Unknown);
+
+        let report =
+            Simulator::default()
+                .target_state_count(3)
+                .check(&graph, &spec, 0, ChooseFirst);
+        assert_eq!(report.verdict("odd"), Verdict::Violated);
+        let path = report.assert_any_discovery("odd");
+        assert_eq!(path.loop_start(), Some(0));
+        assert_eq!(path.into_states(), vec![0, 2, 0]);
     }
 
     // From 0, action 0 loops, 1 finishes, 2 leaves the boundary and 3 is ignored.
+    // Action 4 loops like 0 but belongs to the fair action class.
     const FAIR: Specification<'static, 'static, u8, u8> = Specification {
         properties: &[Property::eventually("done", &|s| *s == 1)],
-        assuming: &[Fairness::weak(&|a| *a == 1 || *a == 3)],
+        assuming: &[Fairness::weak(&|a| matches!(*a, 1 | 3 | 4))],
     };
     struct FairRun(&'static [u8]);
 
@@ -704,7 +735,11 @@ mod test {
         }
 
         fn next_state(&self, _: &u8, a: u8) -> Option<u8> {
-            (a != 3).then_some(a)
+            match a {
+                3 => None,
+                4 => Some(0),
+                _ => Some(a),
+            }
         }
 
         fn within_boundary(&self, s: &u8) -> bool {
@@ -715,23 +750,41 @@ mod test {
     #[test]
     fn ignored_attempt_does_not_satisfy_fairness() {
         // The chooser tries 3, then 0. The enabled move to 1 is never taken.
-        Simulator::default()
-            .target_state_count(10)
-            .check(&FairRun(&[3, 1, 0]), &FAIR, 0, ChooseFirst)
-            .assert_no_discovery("done");
+        assert_eq!(
+            Simulator::default()
+                .target_state_count(10)
+                .check(&FairRun(&[3, 1, 0]), &FAIR, 0, ChooseFirst)
+                .verdict("done"),
+            Verdict::Unknown
+        );
+
+        let report = Simulator::default().target_state_count(3).check(
+            &FairRun(&[4, 1]),
+            &FAIR,
+            0,
+            ChooseFirst,
+        );
+        assert_eq!(report.verdict("done"), Verdict::Violated);
+        report.assert_discovery("done", vec![4]);
     }
 
     #[test]
     fn simulation_only_uses_in_bounds_successors() {
-        Simulator::default()
-            .target_state_count(10)
-            .check(&FairRun(&[2, 1]), &FAIR, 0, ChooseFirst)
-            .assert_no_discovery("done");
+        let (visitor, visited) = StateRecorder::new_with_accessor();
+        let report = Simulator::default()
+            .visitor(visitor)
+            .target_state_count(2)
+            .check(&FairRun(&[2, 1]), &FAIR, 0, ChooseFirst);
+        assert_eq!(visited(), vec![0, 1]);
+        assert_eq!(report.verdict("done"), Verdict::Unknown);
+
         // No in-bounds successor means the initial state itself is terminal.
-        Simulator::default()
-            .target_state_count(10)
-            .check(&FairRun(&[2]), &FAIR, 0, ChooseFirst)
-            .assert_discovery("done", vec![]);
+        let report =
+            Simulator::default()
+                .target_state_count(2)
+                .check(&FairRun(&[2]), &FAIR, 0, ChooseFirst);
+        assert_eq!(report.verdict("done"), Verdict::Violated);
+        report.assert_discovery("done", vec![]);
     }
 
     #[test]
@@ -801,13 +854,13 @@ mod test {
     fn cancellation_calls_finish_once_on_the_calling_thread() {
         struct Stop<'a>(&'a mut usize, thread::ThreadId);
         impl ProgressReporter<Chain<'static>> for Stop<'_> {
-            fn progress(&mut self, _: &Progress<'_, Chain<'static>>) -> ControlFlow<()> {
+            fn progress(&mut self, _: &Report<'_, Chain<'static>>) -> ControlFlow<()> {
                 ControlFlow::Break(())
             }
 
             fn finish(&mut self, report: &Report<'_, Chain<'static>>) {
                 assert_eq!(thread::current().id(), self.1);
-                assert!(report.was_cancelled());
+                assert_eq!(report.status(), Status::Incomplete(StopReason::Cancelled));
                 *self.0 += 1;
             }
         }
@@ -820,7 +873,7 @@ mod test {
             UniformChooser,
             Stop(&mut calls, thread::current().id()),
         );
-        assert!(report.was_cancelled());
+        assert_eq!(report.status(), Status::Incomplete(StopReason::Cancelled));
         assert_eq!(calls, 1);
     }
 
@@ -835,7 +888,7 @@ mod test {
                 0,
                 UniformChooser,
             );
-        assert!(report.was_cancelled());
+        assert_eq!(report.status(), Status::Incomplete(StopReason::Timeout));
         assert!(report.discovery("finish").is_none());
     }
 }

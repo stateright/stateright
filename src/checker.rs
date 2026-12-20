@@ -14,26 +14,38 @@ mod worker_group;
 use crate::has_discoveries::HasDiscoveries;
 pub use crate::report::ProgressReporter;
 use crate::{Expectation, Fairness, Model, Predicate, Property, Specification, SpecificationFor};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use worker_group::WorkerGroup;
 
 struct Shutdown {
     stop: AtomicBool,
     deadline: Option<Instant>,
+    reason: OnceLock<StopReason>,
 }
 
 impl Shutdown {
+    fn request(&self, reason: StopReason) {
+        self.reason.get_or_init(|| reason);
+        self.stop.store(true, Ordering::Release);
+    }
+
+    fn interruption(&self) -> Option<StopReason> {
+        // A panic also sets the stop flag. Its payload replaces the report.
+        self.stopped()
+            .then(|| self.reason.get().copied().unwrap_or(StopReason::Cancelled))
+    }
+
     fn stopped(&self) -> bool {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            self.stop.store(true, Ordering::Relaxed)
+            self.request(StopReason::Timeout)
         }
-        self.stop.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Acquire)
     }
 }
 
@@ -42,11 +54,19 @@ struct CheckContext<'m, 's, M: Model> {
     model: &'m M,
     spec: &'s SpecificationFor<'s, 'm, M>,
     shutdown: Shutdown,
+    // A stop request can arrive after the last state has been explored.
+    // Only skipped work prevents a search from being exhaustive.
+    skipped: OnceLock<StopReason>,
+    temporal: parking_lot::Mutex<HashMap<&'static str, Result<(), StopReason>>>,
 }
 
 impl<'m, 's, M: Model> CheckContext<'m, 's, M> {
+    fn skip(&self, reason: StopReason) {
+        self.skipped.get_or_init(|| reason);
+    }
+
     fn new(timeout: Option<Duration>, model: &'m M, spec: &'s SpecificationFor<'s, 'm, M>) -> Self {
-        let mut names = std::collections::HashSet::new();
+        let mut names = HashSet::new();
         for p in spec.properties {
             assert!(
                 names.insert(p.name),
@@ -57,8 +77,11 @@ impl<'m, 's, M: Model> CheckContext<'m, 's, M> {
         Self {
             model,
             spec,
+            skipped: OnceLock::new(),
+            temporal: Default::default(),
             shutdown: Shutdown {
                 stop: AtomicBool::new(false),
+                reason: OnceLock::new(),
                 deadline: timeout.map(|d| Instant::now() + d),
             },
         }
@@ -144,9 +167,9 @@ macro_rules! impl_checker_options {
 
             /// Limit the search depth. A depth of zero disables the limit.
             ///
-            /// BFS and DFS count initial states at depth 1. They record the depth
-            /// reached but skip states at the limit before visiting them or
-            /// checking properties.
+            /// BFS and DFS count initial states at depth 1. States at the limit
+            /// contribute to the reported depth but are neither visited nor expanded.
+            /// The separate liveness search may still evaluate predicates at the limit.
             ///
             /// Simulation starts at depth 0 and counts each recorded action,
             /// including ignored actions. It checks the limit after each transition
@@ -225,6 +248,11 @@ impl<M: Model> BfsChecker<M> {
     /// predicates follow shortest paths. Parallel workers can discover longer paths first.
     ///
     /// This blocks until all workers have joined.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an invalid or unsupported [`Specification`]. Panics in the
+    /// model and its predicates propagate to the caller.
     pub fn check<'m>(&self, model: &'m M, spec: &SpecificationFor<'_, 'm, M>) -> Report<'m, M>
     where
         M: Model + Send + Sync,
@@ -236,6 +264,10 @@ impl<M: Model> BfsChecker<M> {
 
     /// Report progress on the calling thread and call [`ProgressReporter::finish`]
     /// with the final report before returning it.
+    ///
+    /// # Panics
+    ///
+    /// See [`Self::check`]. Panics in the reporter also propagate to the caller.
     pub fn check_with_reporter<'m>(
         &self,
         model: &'m M,
@@ -280,6 +312,11 @@ impl<M: Model> DfsChecker<M> {
     /// but does not guarantee shortest paths.
     ///
     /// This blocks until all workers have joined.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an invalid or unsupported [`Specification`]. Panics in the
+    /// model and its predicates propagate to the caller.
     pub fn check<'m>(&self, model: &'m M, spec: &SpecificationFor<'_, 'm, M>) -> Report<'m, M>
     where
         M: Model + Send + Sync,
@@ -291,6 +328,10 @@ impl<M: Model> DfsChecker<M> {
 
     /// Report progress on the calling thread and call [`ProgressReporter::finish`]
     /// with the final report before returning it.
+    ///
+    /// # Panics
+    ///
+    /// See [`Self::check`]. Panics in the reporter also propagate to the caller.
     pub fn check_with_reporter<'m>(
         &self,
         model: &'m M,
@@ -333,9 +374,17 @@ impl_symmetry_options!(Simulator);
 impl<M: Model> Simulator<M> {
     /// Sample execution paths from initial states to reach deep states in models
     /// that are too large to check exhaustively.
-    /// With the default stopping rule and no properties, each worker runs one trace.
+    /// With an empty specification and no state budget, each worker
+    /// samples one trace.
+    /// A depth limit applies to each trace. The simulator can start new traces
+    /// indefinitely unless you set a state budget or timeout.
     ///
     /// This blocks until all workers have joined.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an invalid or unsupported [`Specification`]. Panics in the
+    /// model and its predicates propagate to the caller.
     pub fn check<'m, C>(
         &self,
         model: &'m M,
@@ -354,6 +403,10 @@ impl<M: Model> Simulator<M> {
 
     /// Report progress on the calling thread and call [`ProgressReporter::finish`]
     /// with the final report before returning it.
+    ///
+    /// # Panics
+    ///
+    /// See [`Self::check`]. Panics in the reporter also propagate to the caller.
     pub fn check_with_reporter<'m, C>(
         &self,
         model: &'m M,
@@ -385,6 +438,13 @@ impl<M: Model> Simulator<M> {
         M::Action: Clone + PartialEq,
         C: Chooser<M>,
     {
+        for property in spec.properties {
+            assert!(
+                property.expectation != Expectation::Reachable,
+                "Cannot verify {:?}: always_reachable requires BFS or DFS",
+                property.name
+            );
+        }
         let context = CheckContext::new(self.0.timeout, model, spec);
         drive(&context, reporter, |workers, context| {
             simulation::SimulationRun::spawn(workers, &self.0, context, seed, chooser)
@@ -392,18 +452,64 @@ impl<M: Model> Simulator<M> {
     }
 }
 
-/// Final statistics and discoveries after all workers have joined.
-///
-/// A report borrows the checked model so it can replay discoveries.
-/// Simulations and searches bounded by depth or state count may
-/// leave paths unexplored.
-pub struct Report<'m, M: Model> {
-    progress: Progress<'m, M>,
-    cancelled: bool,
+/// The overall status of a check. A completed check can still have
+/// unresolved properties. See [`Report::verdict`] for individual results.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status {
+    /// A progress callback is observing the check.
+    Running,
+    /// The search exhausted the state space and resolved every property.
+    Exhaustive,
+    /// All requested properties were decided without exhaustive exploration.
+    Conclusive,
+    /// Some requested work remains unresolved.
+    Incomplete(StopReason),
 }
 
-/// Search statistics and discoveries. The reporter borrows these for one call.
-pub struct Progress<'m, M: Model> {
+/// Why a check left work unresolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopReason {
+    /// The reporter requested cancellation.
+    Cancelled,
+    /// The deadline expired.
+    Timeout,
+    /// The search reached its state budget.
+    StateLimit,
+    /// A depth cutoff prevented expansion.
+    DepthLimit,
+    /// The configured discovery condition was met.
+    FinishWhen,
+    /// The simulator sampled paths without exhausting the model.
+    Simulation,
+}
+
+/// The outcome of checking an individual property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    /// The property holds.
+    Satisfied,
+    /// The property fails.
+    Violated,
+    /// The search has established neither outcome.
+    Unknown,
+}
+
+/// Statistics, discoveries, and verdicts during and after a check.
+///
+/// An example satisfies a `sometimes` property. A counterexample refutes a
+/// universal property. Only a completed search for that property can
+/// establish that no such path exists.
+///
+/// ```
+/// # use stateright::*;
+/// # let model = ();
+/// let report = model.check(&Specification::new(&[Property::sometimes("goal", &|_| true)]));
+/// assert_eq!(report.verdict("goal"), Verdict::Satisfied);
+/// report.assert_properties();
+/// ```
+pub struct Report<'m, M: Model> {
+    status: Status,
+    absent: HashSet<&'static str>,
     model: &'m M,
     properties: Vec<Property<'m, M::State>>,
     assuming: Vec<Fairness<'m, M::Action>>,
@@ -414,12 +520,19 @@ pub struct Progress<'m, M: Model> {
     depth: usize,
     discoveries: HashMap<&'static str, Path<M::State, M::Action>>,
 }
-impl<M: Model> Progress<'_, M> {
-    fn update(&mut self, run: &impl Run, elapsed: Duration)
+impl<M: Model> Report<'_, M> {
+    fn update(&mut self, run: &impl Run, elapsed: Duration, context: &CheckContext<'_, '_, M>)
     where
         M::State: Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
+        // A temporal search returns Ok(()) when it rules out a counterexample.
+        // Err leaves the verdict unknown. complete() uses the stop reason.
+        for (&name, result) in context.temporal.lock().iter() {
+            if result.is_ok() {
+                self.absent.insert(name);
+            }
+        }
         self.elapsed = elapsed;
         self.states = run.state_count();
         self.unique = run.unique_state_count();
@@ -455,7 +568,9 @@ where
     M::Action: Clone + PartialEq,
 {
     let began = Instant::now();
-    let mut progress = Progress {
+    let mut report = Report {
+        status: Status::Running,
+        absent: HashSet::new(),
         model: context.model,
         properties: context.spec.properties.to_vec(),
         assuming: context.spec.assuming.to_vec(),
@@ -471,19 +586,16 @@ where
         |workers| start(workers, context),
         |run| {
             let reporter = reporter.as_deref_mut()?;
-            progress.update(run, began.elapsed());
-            if reporter.progress(&progress).is_break() {
-                context.shutdown.stop.store(true, Ordering::Relaxed);
+            report.update(run, began.elapsed(), context);
+            if reporter.progress(&report).is_break() {
+                context.shutdown.request(StopReason::Cancelled);
                 return None;
             }
             Some(reporter.interval())
         },
     );
-    progress.update(&run, began.elapsed());
-    let report = Report {
-        cancelled: context.shutdown.stop.load(Ordering::Relaxed),
-        progress,
-    };
+    report.update(&run, began.elapsed(), context);
+    report.complete(context);
     if let Some(reporter) = reporter {
         reporter.finish(&report);
     }
@@ -511,7 +623,7 @@ trait Run {
     }
 }
 
-impl<M: Model> Progress<'_, M> {
+impl<M: Model> Report<'_, M> {
     /// The borrowed model.
     pub fn model(&self) -> &M {
         self.model
@@ -545,8 +657,9 @@ impl<M: Model> Progress<'_, M> {
     pub fn duration(&self) -> Duration {
         self.elapsed
     }
-    /// Get one discovery without cloning unrelated paths.
-    pub fn discovery(&self, name: &'static str) -> Option<Path<M::State, M::Action>>
+    /// Get one discovery without cloning unrelated paths. Use [`Self::verdict`]
+    /// to distinguish established absence from an unresolved property.
+    pub fn discovery(&self, name: &str) -> Option<Path<M::State, M::Action>>
     where
         M::State: Clone,
         M::Action: Clone,
@@ -558,95 +671,98 @@ impl<M: Model> Progress<'_, M> {
         &self.discoveries
     }
 
-    /// Indicates whether a discovery for this property would be an
-    /// example or a counterexample.
-    ///
-    /// Panics if the property name is unknown.
-    pub fn discovery_classification(&self, name: &str) -> DiscoveryClassification {
-        let properties = self.specification().properties;
-        let property = properties.iter().find(|p| p.name == name).unwrap();
-        match property.expectation {
-            Expectation::Always | Expectation::Eventually | Expectation::Reachable => {
-                DiscoveryClassification::Counterexample
+    fn complete(&mut self, context: &CheckContext<'_, '_, M>) {
+        // Each temporal property has its own search. Only always and
+        // sometimes depend on exhausting the shared state traversal.
+        let skipped = context.skipped.get().copied();
+        if skipped.is_none() {
+            for p in &self.properties {
+                if matches!(p.expectation, Expectation::Always | Expectation::Sometimes)
+                    && !self.discoveries.contains_key(p.name)
+                {
+                    self.absent.insert(p.name);
+                }
             }
-            Expectation::Sometimes => DiscoveryClassification::Example,
         }
-    }
-}
-impl<'m, M: Model> Report<'m, M> {
-    /// The final snapshot, even if there were no progress callbacks.
-    pub fn progress(&self) -> &Progress<'m, M> {
-        &self.progress
-    }
-    /// Whether the reporter requested cancellation or the timeout expired.
-    /// A state or depth limit can also bound a check without cancelling it.
-    pub fn was_cancelled(&self) -> bool {
-        self.cancelled
-    }
-    /// See [`Progress::model`].
-    pub fn model(&self) -> &M {
-        self.progress.model()
-    }
-    /// See [`Progress::specification`].
-    pub fn specification(&self) -> SpecificationFor<'_, '_, M> {
-        self.progress.specification()
-    }
-    /// See [`Progress::state_count`].
-    pub fn state_count(&self) -> usize {
-        self.progress.state_count()
-    }
-    /// See [`Progress::unique_state_count`].
-    pub fn unique_state_count(&self) -> usize {
-        self.progress.unique_state_count()
-    }
-    /// See [`Progress::max_depth`].
-    pub fn max_depth(&self) -> usize {
-        self.progress.max_depth()
-    }
-    /// See [`Progress::duration`].
-    pub fn duration(&self) -> Duration {
-        self.progress.duration()
-    }
-    /// See [`Progress::checks_reachability`].
-    pub fn checks_reachability(&self) -> bool {
-        self.progress.checks_reachability()
-    }
-    /// See [`Progress::discoveries`].
-    pub fn discoveries(&self) -> &HashMap<&'static str, Path<M::State, M::Action>> {
-        self.progress.discoveries()
-    }
-    /// See [`Progress::discovery_classification`].
-    pub fn discovery_classification(&self, name: &str) -> DiscoveryClassification {
-        self.progress.discovery_classification(name)
-    }
-    /// See [`Progress::discovery`].
-    pub fn discovery(&self, name: &'static str) -> Option<Path<M::State, M::Action>>
-    where
-        M::Action: Clone,
-        M::State: Clone,
-    {
-        self.progress.discovery(name)
+        let reason = skipped.or_else(|| {
+            let temporal = context.temporal.lock();
+            self.properties
+                .iter()
+                .find_map(|p| temporal.get(p.name)?.err())
+        });
+        let resolved = self.discoveries.len() + self.absent.len();
+        self.status = match reason {
+            None => Status::Exhaustive,
+            Some(_) if resolved > 0 && resolved == self.properties.len() => Status::Conclusive,
+            Some(why) => Status::Incomplete(why),
+        };
     }
 
-    /// Verifies that examples exist for all `sometimes` properties and that no
-    /// counterexamples exist for the remaining properties.
-    ///
-    /// Panics if the check was cancelled or timed out, or if the specification
-    /// includes an `always_reachable` property that this checker does not support.
+    /// Only progress callbacks see [`Status::Running`].
+    /// Cancellation and search limits do not invalidate conclusions
+    /// already established by the search.
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    /// Panics unless the search exhausted the state space.
+    pub fn assert_exhaustive(&self) {
+        assert_eq!(
+            self.status,
+            Status::Exhaustive,
+            "expected exhaustive exploration"
+        );
+    }
+
+    fn property(&self, name: &str) -> &Property<'_, M::State> {
+        self.properties
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("Unknown property {name:?}"))
+    }
+
+    /// Whether a discovery would be an example or a counterexample.
+    /// Panics if the specification has no property with this name.
+    pub fn discovery_classification(&self, name: &str) -> DiscoveryClassification {
+        let property = self.property(name);
+        if property.expectation.discovery_is_failure() {
+            DiscoveryClassification::Counterexample
+        } else {
+            DiscoveryClassification::Example
+        }
+    }
+
+    /// Returns the current verdict. Panics for a name outside the specification.
+    pub fn verdict(&self, name: &str) -> Verdict {
+        let example = !self.property(name).expectation.discovery_is_failure();
+        let found = self.discoveries.contains_key(name);
+        if !found && !self.absent.contains(name) {
+            Verdict::Unknown
+        } else if found == example {
+            Verdict::Satisfied
+        } else {
+            Verdict::Violated
+        }
+    }
+
+    /// Panics on a violated or unknown property. An empty specification
+    /// requests traversal, so it requires exhaustive exploration.
     pub fn assert_properties(&self)
     where
-        M::Action: Debug + Clone + PartialEq,
-        M::State: Debug + Clone + PartialEq,
+        M::Action: Debug,
+        M::State: Debug,
     {
-        assert!(!self.was_cancelled(), "check incomplete");
-        for p in self.specification().properties {
-            match p.expectation {
-                Expectation::Always => self.assert_no_discovery(p.name),
-                Expectation::Eventually => self.assert_no_discovery(p.name),
-                Expectation::Reachable => self.assert_no_discovery(p.name),
-                Expectation::Sometimes => {
-                    self.assert_any_discovery(p.name);
+        if self.properties.is_empty() {
+            self.assert_exhaustive();
+        }
+        for p in &self.properties {
+            match self.verdict(p.name) {
+                Verdict::Satisfied => {}
+                Verdict::Unknown => panic!("Unknown verdict for {:?} ({:?})", p.name, self.status),
+                Verdict::Violated if p.expectation.discovery_is_failure() => {
+                    self.assert_no_discovery(p.name)
                 }
+                Verdict::Violated => panic!("No example for {:?}", p.name),
             }
         }
     }
@@ -663,28 +779,16 @@ impl<'m, M: Model> Report<'m, M> {
         panic!("Discovery for \"{name}\" not found.");
     }
 
-    /// Panics if a discovery is found, if this checker does not support the
-    /// specified property, or if the check was cancelled or timed out.
-    pub fn assert_no_discovery(&self, name: &'static str)
+    /// Asserts that the search ruled out a discovery for this property.
+    ///
+    /// Panics if a discovery exists, the verdict is unknown, or the
+    /// property name is absent from the specification.
+    pub fn assert_no_discovery(&self, name: &str)
     where
-        M::Action: Debug + Clone + PartialEq,
-        M::State: Debug + Clone + PartialEq,
+        M::Action: Debug,
+        M::State: Debug,
     {
-        assert!(
-            !self.was_cancelled(),
-            "cannot establish absence after cancellation"
-        );
-        if !self.checks_reachability() {
-            assert!(
-                !self
-                    .specification()
-                    .properties
-                    .iter()
-                    .any(|p| p.name == name && p.expectation == Expectation::Reachable),
-                "Cannot verify {name:?}: always_reachable requires BFS or DFS"
-            );
-        }
-        if let Some(found) = self.discovery(name) {
+        if let Some(found) = self.discoveries.get(name) {
             panic!(
                 "Unexpected \"{}\" {} {}Last state: {:?}\n",
                 name,
@@ -693,6 +797,12 @@ impl<'m, M: Model> Report<'m, M> {
                 found.last_state()
             );
         }
+        self.property(name);
+        assert!(
+            self.absent.contains(name),
+            "Cannot establish absence for {name:?} ({:?})",
+            self.status
+        );
     }
 
     /// Panics if the specified actions do not result in a discovery for the specified property
@@ -920,6 +1030,7 @@ mod test_eventually_property_checker {
     use crate::test_util::dgraph::DGraph;
     use crate::{
         BfsChecker, DfsChecker, Fairness, Model, Path, Property, Specification, StateRecorder,
+        Verdict,
     };
 
     #[test]
@@ -940,7 +1051,8 @@ mod test_eventually_property_checker {
                 .check(&graph, &spec),
         ] {
             assert_eq!(report.max_depth(), 3);
-            report.assert_no_discovery("reach 3");
+            assert_eq!(report.verdict("reach 3"), Verdict::Unknown);
+            assert!(report.discovery("reach 3").is_none());
         }
         // The root has depth 1, so state 2 reaches the cutoff before it is visited.
         assert_eq!(bfs_visited(), vec![0, 1]);
@@ -1404,9 +1516,7 @@ mod test_first_discovery {
 #[cfg(test)]
 mod test_reachable_property_checker {
     use crate::test_util::dgraph::DGraph;
-    use crate::{
-        BfsChecker, DfsChecker, Model, Property, Simulator, Specification, UniformChooser,
-    };
+    use crate::{BfsChecker, DfsChecker, Model, Property, Specification, Verdict};
 
     const ZERO_REACHABLE: Specification<u8, u8> =
         Specification::new(&[Property::always_reachable("zero", &|s| *s == 0)]);
@@ -1423,16 +1533,6 @@ mod test_reachable_property_checker {
         assert!(bfs.checks_reachability() && dfs.checks_reachability());
         bfs.assert_discovery("zero", vec![1]);
         dfs.assert_discovery("zero", vec![1]);
-    }
-
-    #[test]
-    #[should_panic(expected = "always_reachable requires BFS or DFS")]
-    fn simulation_cannot_assert_skipped_reachability() {
-        let graph = zero_becomes_unreachable();
-        Simulator::default()
-            .target_state_count(4)
-            .check(&graph, &ZERO_REACHABLE, 0, UniformChooser)
-            .assert_properties();
     }
 
     #[test]
@@ -1458,12 +1558,12 @@ mod test_reachable_property_checker {
     }
 
     #[test]
-    fn depth_limit_does_not_cause_a_reachability_violation() {
+    fn depth_cutoff_leaves_reachability_unknown() {
         let graph = DGraph::default().with_path(vec![0, 1, 2, 3, 0]);
-        BfsChecker::default()
+        let report = BfsChecker::default()
             .target_max_depth(3)
-            .check(&graph, &ZERO_REACHABLE)
-            .assert_no_discovery("zero");
+            .check(&graph, &ZERO_REACHABLE);
+        assert_eq!(report.verdict("zero"), Verdict::Unknown);
     }
 
     #[test]
@@ -1555,12 +1655,12 @@ mod test_report {
             WriteReporter::new(&mut written),
         );
         let output = String::from_utf8(written).unwrap();
-        assert_eq!(output.matches("Done.").count(), 1);
+        assert_eq!(output.matches("Conclusive.").count(), 1);
         // We skip verification of the initial "Checking" message due to execution timing uncertainty.
         // The reporter's periodic reporting mechanism may not have enough time to emit the initial
         // status message if model checking completes too quickly.
         assert!(
-            output.contains("Done. states=15, unique=12, depth=4, sec="),
+            output.contains("Conclusive. states=15, unique=12, depth=4, sec="),
             "Output did not contain expected completion message (see test). output={output:?}`"
         );
         assert!(
@@ -1607,7 +1707,7 @@ mod test_report {
         );
         let output = String::from_utf8(written).unwrap();
         assert!(
-            output.contains("Done. states=55, unique=55, depth=28, sec="),
+            output.contains("Conclusive. states=55, unique=55, depth=28, sec="),
             "Output did not contain expected completion message (see test). output={output:?}`"
         );
         assert!(

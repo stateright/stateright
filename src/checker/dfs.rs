@@ -1,6 +1,6 @@
 //! Private module for selective re-export.
 
-use crate::checker::{CheckContext, Discovery, Expectation, Path, Run, liveness};
+use crate::checker::{CheckContext, Discovery, Expectation, Path, Run, StopReason, liveness};
 use crate::job_market::JobBroker;
 use crate::{CheckerVisitor, Fingerprint, Model, Property, fingerprint};
 use dashmap::{DashMap, DashSet};
@@ -91,9 +91,6 @@ impl DfsRun {
                 log::debug!("{t}: Thread started.");
                 let mut pending = VecDeque::new();
                 loop {
-                    if context.shutdown.stopped() {
-                        return;
-                    }
                     // Step 1: Do work.
                     if pending.is_empty() {
                         pending = {
@@ -110,6 +107,12 @@ impl DfsRun {
                             jobs
                         };
                     }
+                    // Check stop conditions only with work in hand. The last
+                    // batch may have exhausted the search at the limit.
+                    if let Some(reason) = context.shutdown.interruption() {
+                        context.skip(reason);
+                        return;
+                    }
                     Self::check_block(
                         context,
                         &state_count,
@@ -122,6 +125,9 @@ impl DfsRun {
                         &max_depth,
                         symmetry,
                     );
+                    if pending.is_empty() {
+                        continue;
+                    }
                     if !context.spec.properties.is_empty()
                         && finish_when.matches(
                             &discoveries.iter().map(|r| *r.key()).collect(),
@@ -133,6 +139,7 @@ impl DfsRun {
                             t,
                             generated.len()
                         );
+                        context.skip(StopReason::FinishWhen);
                         return;
                     }
                     if let Some(target_state_count) = target_state_count {
@@ -142,6 +149,7 @@ impl DfsRun {
                                 t,
                                 generated.len()
                             );
+                            context.skip(StopReason::StateLimit);
                             return;
                         }
                     }
@@ -206,6 +214,7 @@ impl DfsRun {
 
             if let Some(target_max_depth) = target_max_depth {
                 if max_depth >= target_max_depth {
+                    context.skip(StopReason::DepthLimit);
                     log::trace!("Skipping state as past max depth {max_depth}");
                     continue;
                 }
@@ -257,6 +266,7 @@ impl DfsRun {
                 }
             }
             if !is_awaiting_discoveries {
+                context.skip(StopReason::FinishWhen);
                 return;
             }
 

@@ -239,6 +239,10 @@ pub trait Model: Sized {
     /// Checks this model using the default breadth-first search.
     /// For parallel search, see [`BfsChecker::parallel`]. For depth-first search
     /// or simulation, see [`DfsChecker`] and [`Simulator`].
+    ///
+    /// # Panics
+    ///
+    /// See [`BfsChecker::check`].
     fn check<'m>(&'m self, spec: &SpecificationFor<'_, 'm, Self>) -> Report<'m, Self>
     where
         Self: Send + Sync,
@@ -306,6 +310,9 @@ pub type Predicate<'p, T> = &'p (dyn Fn(&T) -> bool + Sync);
 /// A [`Report`] copies the properties and fairness assumptions, so their
 /// slices only need to live until the check returns. The report borrows
 /// the predicates and may evaluate them again when replaying discoveries.
+///
+/// Checkers require unique property names. BFS and DFS support all properties.
+/// [`Simulator`] rejects [`Property::always_reachable`] before simulation starts.
 ///
 /// With an empty property slice, BFS and DFS explore the state space without
 /// stopping for discoveries.
@@ -397,8 +404,9 @@ impl<'p, S> Property<'p, S> {
     /// Something that stays possible: from every reachable state some path leads to a state
     /// satisfying `condition`, i.e. CTL's `AG EF condition`, such as a system that can always be
     /// reset. The model checker will try to discover a path to a state from which no path does.
-    /// The BFS and DFS checkers check these on an additional thread, while the other checkers
-    /// do not.
+    /// [`BfsChecker`] and [`DfsChecker`] search for these paths on a separate thread.
+    /// [`Simulator`] rejects this property before starting because a sampled path
+    /// cannot establish that no other path reaches the condition.
     pub const fn always_reachable(
         name: &'static str,
         condition: Predicate<'p, S>,
