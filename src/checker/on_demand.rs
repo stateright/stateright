@@ -51,6 +51,7 @@ where
     {
         let model = Arc::new(options.model);
         let target_state_count = options.target_state_count;
+        let target_max_depth = options.target_max_depth;
         let thread_count = options.thread_count;
         let visitor = Arc::new(options.visitor);
         let property_count = model.properties().len();
@@ -195,6 +196,7 @@ where
                                 &discoveries,
                                 &visitor,
                                 1500,
+                                target_max_depth,
                                 &max_depth,
                             );
                             pending.append(&mut targetted_pending);
@@ -266,6 +268,7 @@ where
         discoveries: &DashMap<&'static str, Vec<usize>>,
         visitor: &Option<Box<dyn CheckerVisitor<M> + Send + Sync>>,
         max_count: usize,
+        target_max_depth: Option<NonZeroUsize>,
         global_max_depth: &AtomicUsize,
     ) where
         M::State: Clone + PartialEq,
@@ -293,6 +296,10 @@ where
                     Ordering::Relaxed,
                 );
                 current_max_depth = max_depth.get();
+            }
+
+            if target_max_depth.is_some_and(|limit| max_depth >= limit) {
+                continue;
             }
 
             if let Some(visitor) = visitor {
@@ -519,6 +526,24 @@ mod test {
         completion
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("on-demand checker did not finish");
+    }
+
+    #[test]
+    fn depth_limit_stops_exploration_without_creating_a_dead_end() {
+        let (recorder, visited) = StateRecorder::new_with_accessor();
+        let checker = DGraph::with_property(Property::eventually("reach 3", |_, s| *s == 3))
+            .with_path(vec![0, 1, 2, 3])
+            .checker()
+            .target_max_depth(3)
+            .visitor(recorder)
+            .spawn_on_demand();
+        checker.run_to_completion();
+        let completed = checker.join();
+
+        // The root has depth 1, so state 2 reaches the cutoff before it is visited.
+        assert_eq!(visited(), vec![0, 1]);
+        assert_eq!(completed.max_depth(), 3);
+        completed.assert_no_discovery("reach 3");
     }
 
     #[test]
