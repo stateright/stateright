@@ -521,11 +521,12 @@ mod test {
     use crate::test_util::dgraph::DGraph;
     use crate::test_util::linear_equation_solver::*;
 
-    /// Always chooses the first init state and the first action left.
+    /// With this chooser, the simulator starts from the first initial state
+    /// and always tries the first remaining action.
     #[derive(Clone)]
-    struct First;
+    struct ChooseFirst;
 
-    impl<M: Model> Chooser<M> for First {
+    impl<M: Model> Chooser<M> for ChooseFirst {
         type State = ();
         fn new_state(&self, _seed: u64) {}
         fn choose_initial_state(&self, _: &mut (), _: &[M::State]) -> usize {
@@ -536,38 +537,53 @@ mod test {
         }
     }
 
-    /// From 0, action 0 is ignored and the others add themselves.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    enum ReplayAction {
+        IgnoreFirst,
+        IgnoreSecond,
+        Advance,
+        Finish,
+    }
+    use ReplayAction::{Advance, Finish, IgnoreFirst, IgnoreSecond};
+
     struct Ignores;
 
     impl Model for Ignores {
         type State = u8;
-        type Action = u8;
+        type Action = ReplayAction;
         fn init_states(&self) -> Vec<u8> {
             vec![0]
         }
-        fn actions(&self, s: &u8, actions: &mut Vec<u8>) {
-            if *s == 0 {
-                actions.extend([0, 1, 2]);
+        fn actions(&self, state: &u8, actions: &mut Vec<Self::Action>) {
+            if *state == 0 {
+                actions.extend([IgnoreFirst, Advance, Finish]);
             }
         }
-        fn next_state(&self, s: &u8, a: u8) -> Option<u8> {
-            (a != 0).then_some(s + a)
+        fn next_state(&self, state: &u8, action: Self::Action) -> Option<u8> {
+            match action {
+                IgnoreFirst | IgnoreSecond => None,
+                Advance => Some(state + 1),
+                Finish => Some(state + 2),
+            }
         }
         fn properties(&self) -> Vec<Property<Self>> {
-            vec![Property::always("below 2", |_, s| *s < 2)]
+            vec![Property::always("below 2", |_, state| *state < 2)]
         }
     }
 
     #[test]
     fn records_paths_that_replay_after_an_ignored_action() {
-        // Ignoring action 0 moves action 2 to the front of the actions left.
+        // The simulator removes IgnoreFirst with swap_remove, moving Finish
+        // to the front. Replay uses the model's full list, where Finish is
+        // still last. The simulator used to record position 0 for both
+        // attempts, so replay tried IgnoreFirst twice.
         let path = Ignores
             .checker()
-            .spawn_simulation(0, First)
+            .spawn_simulation(0, ChooseFirst)
             .join()
             .discovery("below 2")
             .unwrap();
-        assert_eq!(path.into_actions(), vec![0, 2]);
+        assert_eq!(path.into_actions(), vec![IgnoreFirst, Finish]);
     }
 
     #[test]
@@ -615,7 +631,7 @@ mod test {
                 .checker()
                 .symmetry_fn(|s| *s)
                 .target_state_count(10)
-                .spawn_simulation(0, First)
+                .spawn_simulation(0, ChooseFirst)
                 .join()
         };
         // Each request at 2 is answered at 1 on the next lap.
@@ -634,7 +650,7 @@ mod test {
             .checker()
             .symmetry_fn(|s| s % 3)
             .target_state_count(10)
-            .spawn_simulation(0, First)
+            .spawn_simulation(0, ChooseFirst)
             .join()
             .assert_no_discovery("answer");
     }
@@ -650,7 +666,7 @@ mod test {
         .checker()
         .symmetry_fn(|s| s % 2)
         .target_state_count(10)
-        .spawn_simulation(0, First)
+        .spawn_simulation(0, ChooseFirst)
         .join();
         assert_eq!(checker.assert_any_discovery("odd").loop_start(), None);
         assert_eq!(checker.assert_any_discovery("response").loop_start(), None);
@@ -679,7 +695,7 @@ mod test {
             .checker()
             .symmetry_fn(|s| *s)
             .target_state_count(10)
-            .spawn_simulation(0, First)
+            .spawn_simulation(0, ChooseFirst)
             .join()
             .assert_no_discovery("done");
     }
@@ -694,7 +710,7 @@ mod test {
             .checker()
             .symmetry_fn(|s| s % 2)
             .target_state_count(10)
-            .spawn_simulation(0, First)
+            .spawn_simulation(0, ChooseFirst)
             .join()
             .assert_no_discovery("done");
     }
@@ -735,11 +751,11 @@ mod test {
 
     #[test]
     fn ignored_attempt_does_not_satisfy_fairness() {
-        // First tries 3, then 0. The enabled move to 1 is never taken.
+        // The chooser tries 3, then 0. The enabled move to 1 is never taken.
         FairRun(&[3, 1, 0])
             .checker()
             .target_state_count(10)
-            .spawn_simulation(0, First)
+            .spawn_simulation(0, ChooseFirst)
             .join()
             .assert_no_discovery("done");
     }
@@ -749,14 +765,14 @@ mod test {
         FairRun(&[2, 1])
             .checker()
             .target_state_count(10)
-            .spawn_simulation(0, First)
+            .spawn_simulation(0, ChooseFirst)
             .join()
             .assert_no_discovery("done");
         // No in-bounds successor means the initial state itself is terminal.
         FairRun(&[2])
             .checker()
             .target_state_count(10)
-            .spawn_simulation(0, First)
+            .spawn_simulation(0, ChooseFirst)
             .join()
             .assert_discovery("done", vec![]);
     }
@@ -767,11 +783,50 @@ mod test {
             .checker()
             .symmetry_fn(|s| *s)
             .target_state_count(10)
-            .spawn_simulation(0, First)
+            .spawn_simulation(0, ChooseFirst)
             .join()
             .assert_any_discovery("done");
         assert_eq!(path.loop_start(), Some(0));
         assert_eq!(path.into_states(), vec![0, 0]);
+    }
+
+    #[test]
+    fn visitor_and_discovery_replay_after_two_ignored_actions() {
+        struct IgnoresTwoActions;
+        impl Model for IgnoresTwoActions {
+            type State = u8;
+            type Action = ReplayAction;
+            fn init_states(&self) -> Vec<u8> {
+                vec![0]
+            }
+            fn actions(&self, _state: &u8, actions: &mut Vec<Self::Action>) {
+                // With ChooseFirst and swap_remove, the simulator tries
+                // IgnoreFirst, IgnoreSecond, then Finish.
+                actions.extend([IgnoreFirst, Advance, Finish, IgnoreSecond]);
+            }
+            fn next_state(&self, _state: &u8, action: Self::Action) -> Option<u8> {
+                match action {
+                    IgnoreFirst | IgnoreSecond => None,
+                    Advance => Some(1),
+                    Finish => Some(2),
+                }
+            }
+            fn properties(&self) -> Vec<Property<Self>> {
+                vec![Property::sometimes("done", |_, state| *state == 2)]
+            }
+        }
+
+        let (visitor, paths) = crate::PathRecorder::new_with_accessor();
+        let checker = IgnoresTwoActions
+            .checker()
+            .visitor(visitor)
+            .spawn_simulation(0, ChooseFirst)
+            .join();
+        let path = checker.discovery("done").unwrap();
+        assert!(paths().contains(&path));
+        assert_eq!(*path.last_state(), 2);
+        assert_eq!(path.encode(&IgnoresTwoActions), "0/0/3/2");
+        assert_eq!(path.into_actions(), [IgnoreFirst, IgnoreSecond, Finish]);
     }
 
     #[test]
