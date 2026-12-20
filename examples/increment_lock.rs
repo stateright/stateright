@@ -109,31 +109,23 @@ impl Model for State {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = pico_args::Arguments::from_env();
     match args.subcommand()?.as_deref() {
         Some("check") => {
             let thread_count = args.opt_free_from_str()?.unwrap_or(3);
             println!("Model checking increment with {thread_count} threads.");
-
-            State::new(thread_count)
-                .checker()
-                .threads(threads)
-                .spawn_dfs()
-                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+            let model = State::new(thread_count);
+            DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
         }
         Some("check-sym") => {
             let thread_count = args.opt_free_from_str()?.unwrap_or(3);
             println!(
                 "Model checking increment with {thread_count} threads using symmetry reduction.",
             );
-
-            State::new(thread_count)
-                .checker()
-                .threads(threads)
+            let model = State::new(thread_count);
+            DfsChecker::parallel()
                 .symmetry()
-                .spawn_dfs()
-                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+                .check_with_reporter(&model, WriteReporter::stdout());
         }
         Some("explore") => {
             let thread_count = args.opt_free_from_str()?.unwrap_or(3);

@@ -1,5 +1,6 @@
 //! Private module for selective re-export.
 
+use super::CheckContext;
 use crate::checker::Discovery;
 use crate::{Expectation, Fairness, Fingerprint, HasDiscoveries, Model, fingerprint};
 use dashmap::DashMap;
@@ -9,60 +10,47 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
-use std::time::SystemTime;
 
 /// Checks `eventually` properties on a thread of its own, as finding a path that never satisfies
-/// one requires a sequential search, and sets the returned flag once done.
-pub(crate) fn spawn<M>(
-    model: Arc<M>,
+/// one requires a sequential search.
+pub(super) fn spawn<'s, M>(
+    workers: &mut super::WorkerGroup<'_, 's>,
+    context: Arc<CheckContext<'s, M>>,
     discoveries: Arc<DashMap<&'static str, Discovery>>,
     finish_when: Arc<HasDiscoveries>,
-    close_at: Option<SystemTime>,
     target_state_count: Option<NonZeroUsize>,
     target_max_depth: Option<NonZeroUsize>,
-) -> (JoinHandle<()>, Arc<AtomicBool>)
-where
-    M: Model + Send + Sync + 'static,
-    M::State: Hash,
+) where
+    M: Model + Send + Sync + 's,
+    M::State: Hash + 's,
 {
-    let done = Arc::new(AtomicBool::new(false));
-    let guard = Done(Arc::clone(&done));
-    let handle = std::thread::Builder::new()
-        .name("liveness".to_owned())
-        .spawn(move || {
-            let _guard = guard;
-            let properties = model.properties();
-            let fairness = model.fairness();
-            let stop = |count: usize| {
-                close_at.is_some_and(|t| SystemTime::now() >= t)
-                    || target_state_count.is_some_and(|t| t.get() <= count)
-                    || finish_when
-                        .matches(&discoveries.iter().map(|r| *r.key()).collect(), &properties)
+    workers.spawn("liveness".to_owned(), move || {
+        let model = context.model;
+        let properties = &context.properties;
+        let fairness = &context.assuming;
+        let stop = |count: usize| {
+            context.stopped()
+                || target_state_count.is_some_and(|t| t.get() <= count)
+                || finish_when.matches(&discoveries.iter().map(|r| *r.key()).collect(), properties)
+        };
+        for property in properties {
+            let discovery = match property.expectation {
+                Expectation::Eventually => counterexample(
+                    model,
+                    property.trigger,
+                    property.condition,
+                    fairness,
+                    target_max_depth,
+                    &stop,
+                ),
+                Expectation::Reachable => trap(model, property.condition, target_max_depth, &stop),
+                _ => continue,
             };
-            for property in &properties {
-                let discovery = match property.expectation {
-                    Expectation::Eventually => counterexample(
-                        &*model,
-                        property.trigger,
-                        property.condition,
-                        &fairness,
-                        target_max_depth,
-                        &stop,
-                    ),
-                    Expectation::Reachable => {
-                        trap(&*model, property.condition, target_max_depth, &stop)
-                    }
-                    _ => continue,
-                };
-                if let Some(discovery) = discovery {
-                    discoveries.insert(property.name, discovery);
-                }
+            if let Some(discovery) = discovery {
+                discoveries.insert(property.name, discovery);
             }
-        })
-        .expect("Failed to spawn a thread");
-    (handle, done)
+        }
+    });
 }
 
 /// Finds the action indices of a shortest path to a state from which no path reaches one satisfying
@@ -156,15 +144,6 @@ struct Visit {
     index: usize,
     previous: Vec<usize>,
     reaches: bool,
-}
-
-/// Marks liveness checking done even if the model panics, so the checker does not wait forever.
-struct Done(Arc<AtomicBool>);
-
-impl Drop for Done {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
 }
 
 /// An action index, the node it leads to and the fairness classes it is in.

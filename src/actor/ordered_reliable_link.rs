@@ -271,7 +271,7 @@ mod test {
     use crate::actor::ordered_reliable_link::{ActorWrapper, MsgWrapper};
     use crate::actor::{Actor, Id, Out};
     use crate::actor::{ActorModel, ActorModelAction, LossyNetwork, Network};
-    use crate::{Checker, Expectation, Model};
+    use crate::{Expectation, Model};
     use std::borrow::Cow;
 
     pub enum TestActor {
@@ -346,26 +346,19 @@ mod test {
 
     #[test]
     fn messages_are_not_delivered_twice() {
-        model()
-            .checker()
-            .spawn_bfs()
-            .join()
-            .assert_no_discovery("no redelivery");
+        model().check().assert_no_discovery("no redelivery");
     }
 
     #[test]
     fn messages_are_delivered_in_order() {
-        model()
-            .checker()
-            .spawn_bfs()
-            .join()
-            .assert_no_discovery("ordered");
+        model().check().assert_no_discovery("ordered");
     }
 
     #[test]
     fn messages_are_eventually_delivered() {
-        let checker = model().checker().spawn_bfs().join();
-        checker.assert_discovery(
+        let model = model();
+        let report = model.check();
+        report.assert_discovery(
             "delivered",
             vec![
                 ActorModelAction::Deliver {

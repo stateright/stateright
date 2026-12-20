@@ -21,7 +21,7 @@
 //!     }
 //! }
 //!
-//! let checker = MyModel.checker().spawn_bfs().join();
+//! let report = MyModel.check();
 //! ```
 //!
 //! ```text
@@ -48,7 +48,7 @@
 //! #     }
 //! # }
 //! #
-//! # let checker = MyModel.checker().spawn_bfs().join();
+//! # let report = MyModel.check();
 //! ```
 
 mod densenatmap;

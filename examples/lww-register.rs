@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 use stateright::{
-    Model,
+    DfsChecker, Model,
     actor::{Actor, ActorModel, Id, spawn},
     report::WriteReporter,
     util::HashableHashMap,
@@ -184,18 +184,15 @@ fn build_model(num_actors: usize) -> ActorModel<LwwActor> {
 }
 
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use stateright::Checker;
-
     let mut args = pico_args::Arguments::from_env();
     match args.subcommand()?.as_deref() {
         Some("check") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);
             let depth = args.opt_free_from_str()?.unwrap_or(8);
-            build_model(client_count)
-                .checker()
+            let model = build_model(client_count);
+            DfsChecker::default()
                 .target_max_depth(depth)
-                .spawn_dfs()
-                .join_and_report(&mut WriteReporter::new(&mut std::io::stdout()));
+                .check_with_reporter(&model, WriteReporter::stdout());
         }
         Some("explore") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);

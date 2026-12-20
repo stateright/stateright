@@ -56,14 +56,14 @@
 //!
 //! // The model checker should quickly find a counterexample sequence of actions that causes an
 //! // actor timestamp to reach a specified maximum.
-//! let checker = ActorModel::new((), ())
+//! let model = ActorModel::new((), ())
 //!     .actor(LogicalClockActor { bootstrap_to_id: None})
 //!     .actor(LogicalClockActor { bootstrap_to_id: Some(Id::from(0)) })
 //!     .property(Expectation::Always, "less than max", |_, state| {
 //!         state.actor_states.iter().all(|s| s.0 < 3)
-//!     })
-//!     .checker().spawn_bfs().join();
-//! checker.assert_discovery("less than max", vec![
+//!     });
+//! let report = model.check();
+//! report.assert_discovery("less than max", vec![
 //!     ActorModelAction::Deliver {
 //!         src: Id::from(1),
 //!         dst: Id::from(0),
@@ -76,7 +76,7 @@
 //!     },
 //! ]);
 //! assert_eq!(
-//!     checker.discovery("less than max").unwrap().last_state().actor_states,
+//!     report.discovery("less than max").unwrap().last_state().actor_states,
 //!     vec![Arc::new(Timestamp(2)), Arc::new(Timestamp(3))]);
 //! ```
 //!
@@ -670,17 +670,14 @@ mod test {
 
     #[test]
     fn vec_can_serve_as_actor() {
-        use crate::StateRecorder;
-        use crate::{Checker, Expectation, Model};
+        use crate::{BfsChecker, Expectation, StateRecorder};
         let (recorder, accessor) = StateRecorder::new_with_accessor();
-        ActorModel::new((), ())
-            .actor(vec![(1.into(), 'A'), (1.into(), 'B')])
-            .actor(vec![(0.into(), 'C'), (0.into(), 'D')])
-            .property(Expectation::Always, "", |_, _| true)
-            .checker()
-            .visitor(recorder)
-            .spawn_bfs()
-            .join();
+        BfsChecker::default().visitor(recorder).check(
+            &ActorModel::new((), ())
+                .actor(vec![(1.into(), 'A'), (1.into(), 'B')])
+                .actor(vec![(0.into(), 'C'), (0.into(), 'D')])
+                .property(Expectation::Always, "", |_, _| true),
+        );
         let mut messages_by_state: Vec<_> = accessor()
             .into_iter()
             .map(|s| {

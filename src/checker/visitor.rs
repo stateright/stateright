@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 ///
 /// ```
 /// # use stateright::*; let model = ();
-/// model.checker()
+/// DfsChecker::default()
 ///     .visitor(|p: Path<_, _>| println!("\t{:?}", p.last_state()))
-///     .spawn_dfs().join();
+///     .check(&model);
 /// ```
 pub trait CheckerVisitor<M: Model> {
     /// The method to apply to every [`Path`].
@@ -40,7 +40,7 @@ where
 /// #   Path::from_actions(&model, (), Vec::new()).unwrap(),
 /// # ].into_iter().collect();
 /// let (recorder, accessor) = PathRecorder::new_with_accessor();
-/// model.checker().visitor(recorder).spawn_dfs().join();
+/// DfsChecker::default().visitor(recorder).check(&model);
 /// assert_eq!(accessor(), expected_paths);
 /// ```
 #[allow(clippy::type_complexity)]
@@ -82,7 +82,7 @@ where
 /// # use stateright::*; let model = ();
 /// # let expected_states = vec![()];
 /// let (recorder, accessor) = StateRecorder::new_with_accessor();
-/// model.checker().visitor(recorder).spawn_dfs().join();
+/// DfsChecker::default().visitor(recorder).check(&model);
 /// assert_eq!(accessor(), expected_states);
 /// ```
 pub struct StateRecorder<M: Model>(Arc<Mutex<Vec<M::State>>>);

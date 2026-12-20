@@ -1,5 +1,5 @@
 use parking_lot::{Condvar, Mutex};
-use std::{collections::VecDeque, sync::Arc, thread::sleep, time::SystemTime};
+use std::{collections::VecDeque, sync::Arc};
 
 /// A market for synchronising the sharing of jobs.
 ///
@@ -46,13 +46,10 @@ struct JobMarket<Job> {
     job_batches: Vec<VecDeque<Job>>,
 }
 
-impl<Job> JobBroker<Job>
-where
-    Job: Send + 'static,
-{
+impl<Job> JobBroker<Job> {
     /// Create a new market for a group of threads.
-    pub fn new(thread_count: usize, close_at: Option<SystemTime>) -> Self {
-        let s = Self {
+    pub fn new(thread_count: usize) -> Self {
+        Self {
             has_new_jobs: Arc::new(Condvar::new()),
             market: Arc::new(Mutex::new(JobMarket {
                 open: true,
@@ -60,22 +57,7 @@ where
                 open_count: thread_count,
                 job_batches: Vec::new(),
             })),
-        };
-        if let Some(closing_time) = close_at {
-            let s1 = s.clone();
-            std::thread::Builder::new()
-                .name("timeout".to_owned())
-                .spawn(move || {
-                    if let Ok(time_to_sleep) = closing_time.duration_since(SystemTime::now()) {
-                        sleep(time_to_sleep);
-                    }
-                    let mut market = s1.market.lock();
-                    log::debug!("Reached timeout, triggering shutdown");
-                    market.open = false;
-                })
-                .unwrap();
         }
-        s
     }
 }
 
@@ -89,6 +71,9 @@ impl<Job> JobBroker<Job> {
             return VecDeque::new();
         }
         loop {
+            if !market.open {
+                return VecDeque::new();
+            }
             if let Some(jobs) = market.job_batches.pop() {
                 log::trace!(
                     "{}: Got jobs. Working.",
@@ -164,11 +149,5 @@ impl<Job> JobBroker<Job> {
             market.job_batches.push(to_share);
             self.has_new_jobs.notify_one();
         }
-    }
-
-    /// See whether the market is closed.
-    pub fn is_closed(&self) -> bool {
-        let market = self.market.lock();
-        !market.open && market.job_batches.is_empty() && market.open_count == 0
     }
 }

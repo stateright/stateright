@@ -18,7 +18,7 @@
 //! is reachable, such as the ability for a distributed system to process a write
 //! request.
 //!
-//! A [`Checker`] will attempt to [discover] a counterexample
+//! A checker will attempt to [discover] a counterexample
 //! for every `always` property and an example for every `sometimes` property,
 //! and these examples/counterexamples are indicated by sequences of system steps
 //! known as [`Path`]s (also known as traces or behaviors). The presence of an
@@ -86,12 +86,12 @@
 //!         })]
 //!     }
 //! }
-//! let checker = Puzzle([1, 4, 2,
+//! let model = Puzzle([1, 4, 2,
 //!                       3, 5, 8,
-//!                       6, 7, 0])
-//!     .checker().spawn_bfs().join();
-//! checker.assert_properties();
-//! checker.assert_discovery("solved", vec![
+//!                       6, 7, 0]);
+//! let report = model.check();
+//! report.assert_properties();
+//! report.assert_discovery("solved", vec![
 //!         Slide::Down,
 //!         // ... results in:
 //!         //       [1, 4, 2,
@@ -115,6 +115,11 @@
 //!     ]);
 //! ```
 //!
+//! By default, [`Model::check`] uses breadth-first search with a single search
+//! worker. For larger models, [`BfsChecker`] and [`DfsChecker`] support parallel
+//! search, and depth-first search can substantially reduce memory usage.
+//! See also the [`explorer`] module for interactive exploration and visualization.
+//!
 //! # What to Read Next
 //!
 //! The [`actor`] and [`semantics`] submodules will be of particular interest to
@@ -124,7 +129,7 @@
 //! in the Stateright repository.
 //!
 //! [`always`]: Property::always
-//! [discover]: Checker::discoveries
+//! [discover]: Report::discoveries
 //! [invariant]: https://en.wikipedia.org/wiki/Invariant_(computer_science)
 //! [`Model`]: Model
 //! [safety property]: https://en.wikipedia.org/wiki/Safety_property
@@ -155,7 +160,7 @@ pub mod util;
 /// then you do not need to implement this interface and can instead leverage
 /// [`actor::Actor`] and [`actor::ActorModel`].
 ///
-/// Use [`Model::explore`] to browse paths or [`Model::checker`] to configure a search.
+/// Use [`Model::explore`] to browse paths or [`Model::check`] to verify properties.
 pub trait Model: Sized {
     /// The type of state upon which this model operates.
     type State;
@@ -256,16 +261,20 @@ pub trait Model: Sized {
         true
     }
 
-    /// Instantiates a [`CheckerBuilder`] for this model.
-    fn checker(self) -> CheckerBuilder<Self>
+    /// Checks this model using the default breadth-first search.
+    /// For parallel search, see [`BfsChecker::parallel`]. For depth-first search
+    /// or simulation, see [`DfsChecker`] and [`Simulator`].
+    fn check(&self) -> Report<'_, Self>
     where
-        Self: Send + Sync + 'static,
-        Self::State: Hash + Send + Sync,
+        Self: Send + Sync,
+        Self::State: Hash + Send + Sync + Clone + PartialEq,
+        Self::Action: Clone + PartialEq,
     {
-        CheckerBuilder::new(self)
+        BfsChecker::default().check(self)
     }
 
-    /// Serves Explorer on the calling thread to browse paths without checking properties.
+    /// Serves Explorer on the calling thread to browse paths
+    /// without checking properties.
     /// See the [`explorer`] module for ways to customize how actions, outcomes,
     /// and paths appear in the browser.
     ///

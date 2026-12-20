@@ -53,7 +53,7 @@ use stateright::report::WriteReporter;
 use stateright::semantics::LinearizabilityTester;
 use stateright::semantics::register::Register;
 use stateright::util::{HashableHashMap, HashableHashSet};
-use stateright::{Checker, Expectation, Model, UniformChooser};
+use stateright::{BfsChecker, DfsChecker, Expectation, Model, Simulator, UniformChooser};
 use std::borrow::Cow;
 use std::time::Duration;
 
@@ -309,18 +309,16 @@ fn can_model_paxos() {
     use stateright::actor::ActorModelAction::Deliver;
 
     // BFS
-    let checker = PaxosModelCfg {
+    let model = PaxosModelCfg {
         client_count: 2,
         server_count: 3,
         network: Network::new_unordered_nonduplicating([]),
     }
-    .into_model()
-    .checker()
-    .spawn_bfs()
-    .join();
-    checker.assert_properties();
+    .into_model();
+    let report = model.check();
+    report.assert_properties();
     #[rustfmt::skip]
-    checker.assert_discovery("value chosen", vec![
+    report.assert_discovery("value chosen", vec![
         Deliver { src: 4.into(), dst: 1.into(), msg: Put(4, 'B') },
         Deliver { src: 1.into(), dst: 0.into(), msg: Internal(Prepare { ballot: (1, 1.into()) }) },
         Deliver { src: 0.into(), dst: 1.into(), msg: Internal(Prepared { ballot: (1, 1.into()), last_accepted: None }) },
@@ -330,21 +328,19 @@ fn can_model_paxos() {
         Deliver { src: 1.into(), dst: 2.into(), msg: Internal(Decided { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) },
         Deliver { src: 4.into(), dst: 2.into(), msg: Get(8) }
     ]);
-    assert_eq!(checker.unique_state_count(), 16_668);
+    assert_eq!(report.unique_state_count(), 16_668);
 
     // DFS
-    let checker = PaxosModelCfg {
+    let model = PaxosModelCfg {
         client_count: 2,
         server_count: 3,
         network: Network::new_unordered_nonduplicating([]),
     }
-    .into_model()
-    .checker()
-    .spawn_dfs()
-    .join();
-    checker.assert_properties();
+    .into_model();
+    let report = DfsChecker::default().check(&model);
+    report.assert_properties();
     #[rustfmt::skip]
-    checker.assert_discovery("value chosen", vec![
+    report.assert_discovery("value chosen", vec![
         Deliver { src: 4.into(), dst: 1.into(), msg: Put(4, 'B') },
         Deliver { src: 1.into(), dst: 0.into(), msg: Internal(Prepare { ballot: (1, 1.into()) }) },
         Deliver { src: 0.into(), dst: 1.into(), msg: Internal(Prepared { ballot: (1, 1.into()), last_accepted: None }) },
@@ -354,7 +350,7 @@ fn can_model_paxos() {
         Deliver { src: 1.into(), dst: 2.into(), msg: Internal(Decided { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) },
         Deliver { src: 4.into(), dst: 2.into(), msg: Get(8) }
     ]);
-    assert_eq!(checker.unique_state_count(), 16_668);
+    assert_eq!(report.unique_state_count(), 16_668);
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -363,7 +359,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = pico_args::Arguments::from_env();
     match args.subcommand()?.as_deref() {
         Some("check-bfs") | Some("check") => {
@@ -372,16 +367,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .opt_free_from_str()?
                 .unwrap_or(Network::new_unordered_nonduplicating([]));
             println!("Model checking Single Decree Paxos with {client_count} clients.");
-            PaxosModelCfg {
+            let model = PaxosModelCfg {
                 client_count,
                 server_count: 3,
                 network,
             }
-            .into_model()
-            .checker()
-            .threads(threads)
-            .spawn_bfs()
-            .report(&mut WriteReporter::new(&mut std::io::stdout()));
+            .into_model();
+            BfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
         }
         Some("check-dfs") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);
@@ -389,16 +381,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .opt_free_from_str()?
                 .unwrap_or(Network::new_unordered_nonduplicating([]));
             println!("Model checking Single Decree Paxos with {client_count} clients.");
-            PaxosModelCfg {
+            let model = PaxosModelCfg {
                 client_count,
                 server_count: 3,
                 network,
             }
-            .into_model()
-            .checker()
-            .threads(threads)
-            .spawn_dfs()
-            .report(&mut WriteReporter::new(&mut std::io::stdout()));
+            .into_model();
+            DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
         }
         Some("check-simulation") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);
@@ -406,17 +395,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .opt_free_from_str()?
                 .unwrap_or(Network::new_unordered_nonduplicating([]));
             println!("Model checking Single Decree Paxos with {client_count} clients.");
-            PaxosModelCfg {
+            let model = PaxosModelCfg {
                 client_count,
                 server_count: 3,
                 network,
             }
-            .into_model()
-            .checker()
-            .threads(threads)
-            .timeout(Duration::from_secs(10))
-            .spawn_simulation(0, UniformChooser)
-            .report(&mut WriteReporter::new(&mut std::io::stdout()));
+            .into_model();
+            Simulator::parallel()
+                .timeout(Duration::from_secs(10))
+                .check_with_reporter(&model, 0, UniformChooser, WriteReporter::stdout());
         }
         Some("explore") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);

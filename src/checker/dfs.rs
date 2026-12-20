@@ -1,54 +1,50 @@
 //! Private module for selective re-export.
 
-use crate::checker::{Checker, Discovery, Expectation, Path, liveness};
+use crate::checker::{CheckContext, Discovery, Expectation, Path, Run, liveness};
 use crate::job_market::JobBroker;
-use crate::{CheckerBuilder, CheckerVisitor, Fingerprint, Model, Property, fingerprint};
+use crate::{CheckerVisitor, Fingerprint, Model, Property, fingerprint};
 use dashmap::{DashMap, DashSet};
 use nohash_hasher::NoHashHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::{BuildHasherDefault, Hash};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // While this file is currently quite similar to bfs.rs, a refactoring to lift shared
 // behavior is being postponed until DPOR is implemented.
 
-pub(crate) struct DfsChecker<M: Model> {
-    // Immutable state.
-    model: Arc<M>,
-    handles: Vec<std::thread::JoinHandle<()>>,
+pub(crate) struct DfsRun<'s, M: Model> {
+    context: Arc<CheckContext<'s, M>>,
 
-    // Mutable state.
-    job_broker: JobBroker<Job<M::State>>,
     state_count: Arc<AtomicUsize>,
     max_depth: Arc<AtomicUsize>,
     generated: Arc<DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>>,
     discoveries: Arc<DashMap<&'static str, Discovery>>,
-    liveness_done: Arc<AtomicBool>,
 }
 type Job<State> = (State, Vec<usize>, NonZeroUsize);
 
-impl<M> DfsChecker<M>
+impl<'s, M> DfsRun<'s, M>
 where
-    M: Model + Send + Sync + 'static,
-    M::State: Hash + Send + 'static,
+    M: Model + Send + Sync + 's,
+    M::State: Hash + Send + 's,
 {
-    pub(crate) fn spawn(options: CheckerBuilder<M>) -> Self
+    pub(crate) fn spawn(
+        workers: &mut super::WorkerGroup<'_, 's>,
+        options: &super::Options<M>,
+        context: Arc<CheckContext<'s, M>>,
+    ) -> Self
     where
         M::State: Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
-        let model = Arc::new(options.model);
+        let model = context.model;
         let symmetry = options.symmetry;
         let target_state_count = options.target_state_count;
         let target_max_depth = options.target_max_depth;
         let thread_count = options.thread_count;
-        let visitor = Arc::new(options.visitor);
-        let finish_when = Arc::new(options.finish_when);
-        let properties = Arc::new(model.properties());
+        let visitor = options.visitor.clone();
+        let finish_when = Arc::new(options.finish_when.clone());
 
         let init_states: Vec<_> = model
             .init_states()
@@ -74,118 +70,113 @@ where
             .map(|(i, s)| (s, vec![i], NonZeroUsize::new(1).unwrap()))
             .collect();
         let discoveries = Arc::new(DashMap::default());
-        let mut handles = Vec::new();
 
-        let close_at = options.timeout.map(|t| SystemTime::now() + t);
-        let mut job_broker = JobBroker::new(thread_count, close_at);
+        let mut job_broker = JobBroker::new(thread_count);
         job_broker.push(pending);
-        let (liveness, liveness_done) = liveness::spawn(
-            Arc::clone(&model),
+        liveness::spawn(
+            workers,
+            Arc::clone(&context),
             Arc::clone(&discoveries),
             Arc::clone(&finish_when),
-            close_at,
             target_state_count,
             target_max_depth,
         );
-        handles.push(liveness);
 
-        for t in 0..thread_count {
-            let model = Arc::clone(&model);
-            let visitor = Arc::clone(&visitor);
+        // Dropping any broker closes the queue. Give the original to the
+        // last worker so returning from spawn cannot close it prematurely.
+        for (t, mut job_broker) in std::iter::repeat_n(job_broker, thread_count).enumerate() {
+            let context = Arc::clone(&context);
+            let visitor = visitor.clone();
             let finish_when = Arc::clone(&finish_when);
-            let properties = Arc::clone(&properties);
-            let mut job_broker = job_broker.clone();
+
             let state_count = Arc::clone(&state_count);
             let max_depth = Arc::clone(&max_depth);
             let generated = Arc::clone(&generated);
             let discoveries = Arc::clone(&discoveries);
-            handles.push(
-                std::thread::Builder::new()
-                    .name(format!("checker-{t}"))
-                    .spawn(move || {
-                        log::debug!("{t}: Thread started.");
-                        let mut pending = VecDeque::new();
-                        loop {
-                            // Step 1: Do work.
-                            if pending.is_empty() {
-                                pending = {
-                                    let jobs = job_broker.pop();
-                                    if jobs.is_empty() {
-                                        log::debug!(
-                                            "{}: No more work. Shutting down... gen={}",
-                                            t,
-                                            generated.len()
-                                        );
-                                        return;
-                                    }
-                                    log::trace!("{}: Job found. size={}", t, jobs.len());
-                                    jobs
-                                };
-                            }
-                            Self::check_block(
-                                &model,
-                                &state_count,
-                                &generated,
-                                &mut pending,
-                                &discoveries,
-                                &visitor,
-                                1500,
-                                target_max_depth,
-                                &max_depth,
-                                symmetry,
-                            );
-                            if finish_when.matches(
-                                &discoveries.iter().map(|r| *r.key()).collect(),
-                                &properties,
-                            ) {
+            workers.spawn(format!("checker-{t}"), move || {
+                log::debug!("{t}: Thread started.");
+                let mut pending = VecDeque::new();
+                loop {
+                    if context.stopped() {
+                        return;
+                    }
+                    // Step 1: Do work.
+                    if pending.is_empty() {
+                        pending = {
+                            let jobs = job_broker.pop();
+                            if jobs.is_empty() {
                                 log::debug!(
-                                    "{}: Discovery complete. Shutting down... gen={}",
+                                    "{}: No more work. Shutting down... gen={}",
                                     t,
                                     generated.len()
                                 );
                                 return;
                             }
-                            if let Some(target_state_count) = target_state_count {
-                                if target_state_count.get() <= state_count.load(Ordering::Relaxed) {
-                                    log::debug!(
-                                        "{}: Reached target state count. Shutting down... gen={}",
-                                        t,
-                                        generated.len()
-                                    );
-                                    return;
-                                }
-                            }
-
-                            // Step 2: Share work.
-                            if pending.len() > 1 && thread_count > 1 {
-                                job_broker.split_and_push(&mut pending);
-                            }
+                            log::trace!("{}: Job found. size={}", t, jobs.len());
+                            jobs
+                        };
+                    }
+                    Self::check_block(
+                        &context,
+                        &state_count,
+                        &generated,
+                        &mut pending,
+                        &discoveries,
+                        &visitor,
+                        1500,
+                        target_max_depth,
+                        &max_depth,
+                        symmetry,
+                    );
+                    if !context.properties.is_empty()
+                        && finish_when.matches(
+                            &discoveries.iter().map(|r| *r.key()).collect(),
+                            &context.properties,
+                        )
+                    {
+                        log::debug!(
+                            "{}: Discovery complete. Shutting down... gen={}",
+                            t,
+                            generated.len()
+                        );
+                        return;
+                    }
+                    if let Some(target_state_count) = target_state_count {
+                        if target_state_count.get() <= state_count.load(Ordering::Relaxed) {
+                            log::debug!(
+                                "{}: Reached target state count. Shutting down... gen={}",
+                                t,
+                                generated.len()
+                            );
+                            return;
                         }
-                    })
-                    .expect("Failed to spawn a thread"),
-            );
+                    }
+
+                    // Step 2: Share work.
+                    if pending.len() > 1 && thread_count > 1 {
+                        job_broker.split_and_push(&mut pending);
+                    }
+                }
+            });
         }
-        DfsChecker {
-            model,
-            handles,
-            job_broker,
+        DfsRun {
+            context,
             state_count,
             max_depth,
             generated,
             discoveries,
-            liveness_done,
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::type_complexity)]
     fn check_block(
-        model: &M,
+        context: &CheckContext<'_, M>,
         state_count: &AtomicUsize,
         generated: &DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>,
         pending: &mut VecDeque<Job<M::State>>,
         discoveries: &DashMap<&'static str, Discovery>,
-        visitor: &Option<Box<dyn CheckerVisitor<M> + Send + Sync>>,
+        visitor: &Option<Arc<dyn CheckerVisitor<M> + Send + Sync>>,
         mut max_count: usize,
         target_max_depth: Option<NonZeroUsize>,
         global_max_depth: &AtomicUsize,
@@ -194,18 +185,17 @@ where
         M::State: Clone + PartialEq,
         M::Action: Clone + PartialEq,
     {
-        let properties = model.properties();
+        let model = context.model;
+        let properties = &context.properties;
 
         let mut current_max_depth = global_max_depth.load(Ordering::Relaxed);
         let mut actions = Vec::new();
         loop {
-            // Done if reached max count.
-            if max_count == 0 {
+            if context.stopped() || max_count == 0 {
                 return;
             }
             max_count -= 1;
 
-            // Done if none pending.
             let (state, action_indices, max_depth) = match pending.pop_back() {
                 None => return,
                 Some(pair) => pair,
@@ -235,7 +225,7 @@ where
             }
 
             // Done if discoveries found for all properties.
-            let mut is_awaiting_discoveries = false;
+            let mut is_awaiting_discoveries = properties.is_empty();
             for property in properties.iter() {
                 match property {
                     Property {
@@ -244,7 +234,6 @@ where
                         ..
                     } => {
                         if !always(model, &state) {
-                            // Races other threads, but keeps the first found, which BFS finds on a shortest path.
                             discoveries
                                 .entry(property.name)
                                 .or_insert_with(|| (action_indices.clone(), None));
@@ -258,7 +247,6 @@ where
                         ..
                     } => {
                         if sometimes(model, &state) {
-                            // Races other threads, but keeps the first found, which BFS finds on a shortest path.
                             discoveries
                                 .entry(property.name)
                                 .or_insert_with(|| (action_indices.clone(), None));
@@ -327,13 +315,13 @@ where
     }
 }
 
-impl<M> Checker<M> for DfsChecker<M>
+impl<M> Run<M> for DfsRun<'_, M>
 where
     M: Model,
     M::State: Hash,
 {
     fn model(&self) -> &M {
-        &self.model
+        self.context.model
     }
 
     fn state_count(&self) -> usize {
@@ -348,37 +336,12 @@ where
         self.max_depth.load(Ordering::Relaxed)
     }
 
-    fn discoveries(&self) -> HashMap<&'static str, Path<M::State, M::Action>>
-    where
-        M::State: Clone + PartialEq,
-        M::Action: Clone + PartialEq,
-    {
-        self.discoveries
-            .iter()
-            .map(|mapref| {
-                (
-                    *mapref.key(),
-                    Path::from_action_indices(
-                        self.model(),
-                        VecDeque::from(mapref.value().0.clone()),
-                    )
-                    .with_loop_start(mapref.value().1),
-                )
-            })
-            .collect()
-    }
-
-    fn handles(&mut self) -> Vec<JoinHandle<()>> {
-        std::mem::take(&mut self.handles)
+    fn discoveries(&self) -> &DashMap<&'static str, Discovery> {
+        &self.discoveries
     }
 
     fn checks_reachability(&self) -> bool {
         true
-    }
-
-    fn is_done(&self) -> bool {
-        (self.job_broker.is_closed() && self.liveness_done.load(Ordering::Relaxed))
-            || self.discoveries.len() == self.model.properties().len()
     }
 }
 
@@ -386,16 +349,15 @@ where
 mod test {
     use super::*;
     use crate::test_util::linear_equation_solver::*;
+    use crate::test_util::panicker::Panicker;
     use crate::*;
 
     #[test]
     fn visits_states_in_dfs_order() {
         let (recorder, accessor) = StateRecorder::new_with_accessor();
-        LinearEquation { a: 2, b: 10, c: 14 }
-            .checker()
+        DfsChecker::default()
             .visitor(recorder)
-            .spawn_dfs()
-            .join();
+            .check(&LinearEquation { a: 2, b: 10, c: 14 });
         assert_eq!(
             accessor(),
             vec![
@@ -434,31 +396,26 @@ mod test {
     #[cfg(not(debug_assertions))] // too slow for debug build
     #[test]
     fn can_complete_by_enumerating_all_states() {
-        let checker = LinearEquation { a: 2, b: 4, c: 7 }
-            .checker()
-            .spawn_dfs()
-            .join();
-        assert_eq!(checker.is_done(), true);
-        checker.assert_no_discovery("solvable");
-        assert_eq!(checker.unique_state_count(), 256 * 256);
+        let model = LinearEquation { a: 2, b: 4, c: 7 };
+        let report = DfsChecker::default().check(&model);
+        report.assert_no_discovery("solvable");
+        assert_eq!(report.unique_state_count(), 256 * 256);
     }
 
     #[test]
     fn can_complete_by_eliminating_properties() {
-        let checker = LinearEquation { a: 2, b: 10, c: 14 }
-            .checker()
-            .spawn_dfs()
-            .join();
-        checker.assert_properties();
-        assert_eq!(checker.unique_state_count(), 55);
+        let model = LinearEquation { a: 2, b: 10, c: 14 };
+        let report = DfsChecker::default().check(&model);
+        report.assert_properties();
+        assert_eq!(report.unique_state_count(), 55);
 
         // DFS found this example...
         assert_eq!(
-            checker.discovery("solvable").unwrap().into_actions(),
+            report.discovery("solvable").unwrap().into_actions(),
             vec![Guess::IncreaseY; 27]
         ); // (2*0 + 10*27) % 256 == 14
         // ... but there are of course other solutions, such as the following.
-        checker.assert_discovery(
+        report.assert_discovery(
             "solvable",
             vec![Guess::IncreaseX, Guess::IncreaseY, Guess::IncreaseX],
         );
@@ -541,27 +498,26 @@ mod test {
         }
 
         // 9 states without symmetry reduction.
-        let checker = Sys.checker().spawn_dfs().join();
-        assert_eq!(checker.unique_state_count(), 9);
-        let checker = Sys.checker().spawn_bfs().join();
-        assert_eq!(checker.unique_state_count(), 9);
+        let report = DfsChecker::default().check(&Sys);
+        assert_eq!(report.unique_state_count(), 9);
+        let report = Sys.check();
+        assert_eq!(report.unique_state_count(), 9);
 
         // 6 states with symmetry reduction. `PathRecorder` panics upon encountering an invalid
         // path, and this was observed in a previous implementation with a bug.
         let (visitor, _) = PathRecorder::new_with_accessor();
-        let checker = Sys.checker().symmetry().visitor(visitor).spawn_dfs().join();
-        assert_eq!(checker.unique_state_count(), 6);
+        let report = DfsChecker::default()
+            .symmetry()
+            .visitor(visitor)
+            .check(&Sys);
+        assert_eq!(report.unique_state_count(), 6);
     }
 
     // test that the checker shuts down all threads properly after a checker thread encounters a
     // panic in the model execution.
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "reached panic state")]
     fn handles_panics_gracefully() {
-        crate::test_util::panicker::Panicker
-            .checker()
-            .threads(2)
-            .spawn_dfs()
-            .join();
+        DfsChecker::default().threads(2).check(&Panicker);
     }
 }

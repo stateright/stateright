@@ -14,7 +14,7 @@ use stateright::report::WriteReporter;
 use stateright::semantics::LinearizabilityTester;
 use stateright::semantics::register::Register;
 use stateright::util::{HashableHashMap, HashableHashSet};
-use stateright::{Checker, Expectation, Model};
+use stateright::{DfsChecker, Expectation, Model};
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -266,18 +266,16 @@ fn can_model_linearizable_register() {
     use stateright::actor::ActorModelAction::Deliver;
 
     // BFS
-    let checker = AbdModelCfg {
+    let model = AbdModelCfg {
         client_count: 2,
         server_count: 2,
         network: Network::new_unordered_nonduplicating([]),
     }
-    .into_model()
-    .checker()
-    .spawn_bfs()
-    .join();
-    checker.assert_properties();
+    .into_model();
+    let report = model.check();
+    report.assert_properties();
     #[rustfmt::skip]
-    checker.assert_discovery("value chosen", vec![
+    report.assert_discovery("value chosen", vec![
         Deliver { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') },
         Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(Query(3)) },
         Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(AckQuery(3, (0, Id::from(0)), '\u{0}')) },
@@ -290,21 +288,19 @@ fn can_model_linearizable_register() {
         Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(Record(6, (1, Id::from(1)), 'B')) },
         Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(AckRecord(6)) },
     ]);
-    assert_eq!(checker.unique_state_count(), 544);
+    assert_eq!(report.unique_state_count(), 544);
 
     // DFS
-    let checker = AbdModelCfg {
+    let model = AbdModelCfg {
         client_count: 2,
         server_count: 2,
         network: Network::new_unordered_nonduplicating([]),
     }
-    .into_model()
-    .checker()
-    .spawn_dfs()
-    .join();
-    checker.assert_properties();
+    .into_model();
+    let report = DfsChecker::default().check(&model);
+    report.assert_properties();
     #[rustfmt::skip]
-    checker.assert_discovery("value chosen", vec![
+    report.assert_discovery("value chosen", vec![
         Deliver { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') },
         Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(Query(3)) },
         Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(AckQuery(3, (0, Id::from(0)), '\u{0}')) },
@@ -317,7 +313,7 @@ fn can_model_linearizable_register() {
         Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(Record(6, (1, Id::from(1)), 'B')) },
         Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(AckRecord(6)) },
     ]);
-    assert_eq!(checker.unique_state_count(), 544);
+    assert_eq!(report.unique_state_count(), 544);
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -326,7 +322,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = pico_args::Arguments::from_env();
     match args.subcommand()?.as_deref() {
         Some("check") => {
@@ -335,16 +330,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .opt_free_from_str()?
                 .unwrap_or(Network::new_unordered_nonduplicating([]));
             println!("Model checking a linearizable register with {client_count} clients.");
-            AbdModelCfg {
+            let model = AbdModelCfg {
                 client_count,
                 server_count: 3,
                 network,
             }
-            .into_model()
-            .checker()
-            .threads(threads)
-            .spawn_dfs()
-            .report(&mut WriteReporter::new(&mut std::io::stdout()));
+            .into_model();
+            DfsChecker::parallel().check_with_reporter(&model, WriteReporter::stdout());
         }
         Some("explore") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);

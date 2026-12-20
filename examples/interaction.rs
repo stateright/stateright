@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use choice::{Choice, choice};
 use stateright::actor::{Actor, ActorModel, Id, Out, model_timeout};
-use stateright::{Checker, Expectation, Model, report::WriteReporter};
+use stateright::{BfsChecker, Expectation, Model, report::WriteReporter};
 
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = pico_args::Arguments::from_env();
 
     let model = ActorModel::<choice![Client, Counter], (), u8>::new((), 0)
@@ -35,17 +34,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.subcommand()?.as_deref() {
         Some("check") => {
-            let checker = model
-                .property(Expectation::Eventually, "success", |_, state| {
-                    state.actor_states.iter().any(state_filter_success)
-                })
-                .checker()
-                .threads(threads)
+            let model = model.property(Expectation::Eventually, "success", |_, state| {
+                state.actor_states.iter().any(state_filter_success)
+            });
+            let report = BfsChecker::parallel()
                 .target_max_depth(30) // To ensure termination of the checker, since the state space is very loosely bounded.
-                .spawn_bfs()
-                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+                .check_with_reporter(&model, WriteReporter::stdout());
 
-            checker.assert_properties();
+            report.assert_properties();
         }
 
         Some("explore") => {

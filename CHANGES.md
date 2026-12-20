@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Checks now borrow the model and return a report after all workers stop.
+  Replace `model.checker().spawn_bfs().join()` with `model.check()`.
+  Breadth-first search, depth-first search, and simulation each
+  default to one search worker. Use `parallel()` to run with more workers.
+- Use `check_with_reporter` to observe progress on the calling thread.
+  The default interval is one second. Return `ControlFlow::Break(())`
+  to stop early. Pass `WriteReporter::stdout()` to print progress and
+  final results automatically, even when the check finishes between updates.
+- A worker panic stops its peers and propagates the original payload to
+  the caller. Timeouts can interrupt a simulation during a long trace.
 - Use `model.explore(address)?;` instead of
   `model.checker().serve(address)` to browse a model in Explorer.
   Explorer temporarily supports manual browsing only. Run BFS or DFS

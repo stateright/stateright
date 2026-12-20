@@ -1,5 +1,39 @@
 //! Utilities for tests.
 
+use crate::{Model, Property};
+
+/// A path from zero through the given limit. Borrowing the limit
+/// lets tests exercise models containing non-`'static` references.
+/// A limit of `usize::MAX` keeps the search busy until cancellation
+/// or a worker panic.
+pub struct Chain<'a> {
+    pub limit: &'a usize,
+    pub properties: Vec<Property<Self>>,
+}
+
+impl Model for Chain<'_> {
+    type State = usize;
+    type Action = ();
+
+    fn init_states(&self) -> Vec<usize> {
+        vec![0]
+    }
+
+    fn actions(&self, state: &usize, actions: &mut Vec<()>) {
+        if state < self.limit {
+            actions.push(());
+        }
+    }
+
+    fn next_state(&self, state: &usize, _: ()) -> Option<usize> {
+        Some(state + 1)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        self.properties.clone()
+    }
+}
+
 /// A machine that cycles between two states.
 pub mod binary_clock {
     use crate::*;
@@ -48,7 +82,6 @@ pub mod binary_clock {
 
 /// A directed graph, specified via paths from initial states.
 pub mod dgraph {
-    use crate::Checker;
     use crate::*;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,10 +140,6 @@ pub mod dgraph {
                 property: self.property,
                 fairness: self.fairness,
             }
-        }
-
-        pub fn check(self) -> impl Checker<Self> {
-            self.checker().spawn_bfs().join()
         }
     }
 

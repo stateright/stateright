@@ -1,8 +1,7 @@
-use stateright::Checker;
 use stateright::actor::model_timeout;
 use stateright::actor::{Actor, ActorModel, Id, Network, Out};
 use stateright::report::WriteReporter;
-use stateright::{Expectation, Model};
+use stateright::{BfsChecker, Expectation, Model};
 use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::{BTreeSet, HashSet};
@@ -495,7 +494,6 @@ impl RaftModelCfg {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = pico_args::Arguments::from_env();
     match args.subcommand()?.as_deref() {
         Some("check") => {
@@ -505,16 +503,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .opt_free_from_str()?
                 .unwrap_or(Network::new_unordered_nonduplicating([]));
             println!("Model checking Raft with {server_count} servers.");
-            RaftModelCfg {
+            let model = RaftModelCfg {
                 server_count,
                 network,
             }
-            .into_model()
-            .checker()
-            .target_max_depth(depth)
-            .threads(threads)
-            .spawn_bfs()
-            .report(&mut WriteReporter::new(&mut std::io::stdout()));
+            .into_model();
+            BfsChecker::parallel()
+                .target_max_depth(depth)
+                .check_with_reporter(&model, WriteReporter::stdout());
         }
         Some("explore") => {
             let server_count = args.opt_free_from_str()?.unwrap_or(3);
@@ -548,15 +544,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 #[test]
 fn visits_expected_number_of_unique_states() {
-    let checker = RaftModelCfg {
+    let model = RaftModelCfg {
         server_count: 2,
         network: Network::new_unordered_duplicating([]),
     }
-    .into_model()
-    .checker()
-    .target_max_depth(7)
-    .spawn_bfs()
-    .join();
+    .into_model();
+    let report = BfsChecker::default().target_max_depth(7).check(&model);
 
-    assert_eq!(checker.unique_state_count(), 1_360);
+    assert_eq!(report.unique_state_count(), 1_360);
 }
