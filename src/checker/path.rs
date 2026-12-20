@@ -119,24 +119,34 @@ Available action indices (none of which match): {:?}"#,
         Some(Path(output, None))
     }
 
-    /// Determines the final state associated with a particular action indices path.
-    pub(crate) fn final_state<M>(model: &M, mut indices: VecDeque<usize>) -> Option<M::State>
+    /// Reconstruct a path from an initial state index followed by action
+    /// indices, in the same order used by [`Path::encode`].
+    /// Returns `None` if the initial state index is missing or any index
+    /// is out of range.
+    ///
+    /// Ignored actions leave the state unchanged. Replay does not infer
+    /// whether the path ends in a cycle.
+    pub fn try_from_indices<M>(model: &M, indices: impl IntoIterator<Item = usize>) -> Option<Self>
     where
         M: Model<State = State, Action = Action>,
-        State: Clone + PartialEq,
-        Action: Clone + PartialEq,
+        Action: Clone,
+        State: Clone,
     {
-        let init_state_index = indices.pop_front()?;
-        let mut matching_state = model.init_states().get(init_state_index)?.clone();
-        while let Some(action_index) = indices.pop_front() {
+        let mut indices = indices.into_iter();
+        let mut state = model.init_states().into_iter().nth(indices.next()?)?;
+        let mut path = Vec::new();
+        for index in indices {
             let mut actions = Vec::new();
-            model.actions(&matching_state, &mut actions);
-            let action = actions.get(action_index)?.clone();
-            if let Some(next_state) = model.next_state(&matching_state, action.clone()) {
-                matching_state = next_state;
-            }
+            model.actions(&state, &mut actions);
+            let action = actions.into_iter().nth(index)?;
+            let next = model
+                .next_state(&state, action.clone())
+                .unwrap_or_else(|| state.clone());
+            path.push((state, Some(action)));
+            state = next;
         }
-        Some(matching_state)
+        path.push((state, None));
+        Some(Self(path, None))
     }
 
     /// Marks the path as ending in a cycle back to the state at `loop_start`.
@@ -171,8 +181,8 @@ Available action indices (none of which match): {:?}"#,
         self.into()
     }
 
-    /// Encodes the path as a sequence of action indices (the 0th index is for the init state)
-    /// delimited by forward lash (`/`) characters.
+    /// Encode the initial state index and subsequent action indices
+    /// as a slash-separated string.
     pub fn encode<M>(&self, model: &M) -> String
     where
         M: Model<State = State, Action = Action>,

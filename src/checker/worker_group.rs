@@ -15,16 +15,34 @@
 //! If the caller panics during startup or progress reporting, we stop
 //! and join the workers while preserving the caller's panic.
 
+use crate::ProgressWaker;
+use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::sync_channel;
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::time::Duration;
 
 pub(super) struct WorkerGroup<'s, 'env> {
     scope: &'s Scope<'s, 'env>,
     stop: &'env AtomicBool,
-    completion: Option<Sender<()>>,
+    completion: Option<Arc<Completion>>,
     handles: Vec<ScopedJoinHandle<'s, ()>>,
+}
+
+// Only workers retain this guard once startup ends. The last one wakes
+// the caller even if a reporter keeps its own wake handle indefinitely.
+struct Completion {
+    finished: Arc<AtomicBool>,
+    waker: ProgressWaker,
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        // A pending wake can absorb this one, so publish completion first.
+        self.finished.store(true, Ordering::Release);
+        self.waker.wake();
+    }
 }
 
 struct StopOnPanic<'a>(&'a AtomicBool);
@@ -85,10 +103,17 @@ impl Drop for WorkerGroup<'_, '_> {
 pub(super) fn run<'env, R>(
     stop: &'env AtomicBool,
     start: impl for<'s> FnOnce(&mut WorkerGroup<'s, 'env>) -> R,
-    mut observe: impl FnMut(&R) -> Option<Duration>,
+    mut observe: impl FnMut(&R, Option<ProgressWaker>) -> ControlFlow<(), Option<Duration>>,
 ) -> R {
+    let finished = Arc::new(AtomicBool::new(false));
     thread::scope(|scope| {
-        let (completion, finished) = channel();
+        let (sender, updates) = sync_channel(1);
+        let waker = ProgressWaker(sender);
+        let completion = Arc::new(Completion {
+            finished: Arc::clone(&finished),
+            waker: waker.clone(),
+        });
+        let mut first = Some(waker);
         let mut group = WorkerGroup {
             scope,
             stop,
@@ -96,13 +121,16 @@ pub(super) fn run<'env, R>(
             handles: Vec::new(),
         };
         let run = start(&mut group);
-        // No messages are sent. The last worker drops its sender and wakes
-        // the reporter immediately, even if its next update is hours away.
         group.completion = None;
-        let mut delay = Duration::ZERO;
-        while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(delay) {
-            let Some(interval) = observe(&run) else { break };
-            delay = interval;
+        while !finished.load(Ordering::Acquire) {
+            let ControlFlow::Continue(interval) = observe(&run, first.take()) else {
+                break;
+            };
+            if let Some(interval) = interval {
+                let _ = updates.recv_timeout(interval);
+            } else {
+                let _ = updates.recv();
+            }
         }
         group.join();
         run
@@ -114,6 +142,7 @@ mod tests {
     use super::*;
     use std::panic::{catch_unwind, panic_any};
     use std::sync::Barrier;
+    use std::sync::mpsc::channel;
     use std::time::Instant;
 
     #[test]
@@ -137,7 +166,7 @@ mod tests {
                         panic_any(42_u32)
                     });
                 },
-                |_| None,
+                |_, _| ControlFlow::Break(()),
             )
         });
         assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&42));
@@ -160,7 +189,7 @@ mod tests {
                         });
                     }
                 },
-                |_| None,
+                |_, _| ControlFlow::Break(()),
             )
         });
         assert!(matches!(
@@ -189,7 +218,7 @@ mod tests {
                         panic_any(PanicOnDrop);
                     });
                 },
-                |_| panic!("reporter failed"),
+                |_, _| panic!("reporter failed"),
             )
         });
         assert_eq!(
@@ -214,7 +243,7 @@ mod tests {
                     });
                     panic!("startup failed")
                 },
-                |_: &()| None,
+                |_: &(), _| ControlFlow::Break(()),
             )
         });
         assert_eq!(
@@ -222,6 +251,77 @@ mod tests {
             Some(&"startup failed")
         );
         assert!(exited.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pending_wake_requests_are_coalesced() {
+        let stop = AtomicBool::new(false);
+        let (release, wait) = channel();
+        let mut updates = 0;
+        run(
+            &stop,
+            |group| {
+                group.spawn("worker".into(), move || {
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+            },
+            |_, handle| {
+                updates += 1;
+                if let Some(waker) = handle {
+                    for _ in 0..100 {
+                        waker.wake();
+                    }
+                } else {
+                    release.send(()).unwrap();
+                }
+                ControlFlow::Continue(None)
+            },
+        );
+        assert_eq!(updates, 2); // The initial update and one for all 100 requests.
+    }
+
+    #[test]
+    fn retaining_a_waker_does_not_prevent_completion() {
+        let (finished, completion) = channel();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let (release, wait) = channel();
+            let mut retained = None;
+            run(
+                &stop,
+                |group| {
+                    group.spawn("worker".into(), move || {
+                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    });
+                },
+                |_, handle| {
+                    retained = handle;
+                    release.send(()).unwrap();
+                    ControlFlow::Continue(None)
+                },
+            );
+            finished.send(retained.unwrap()).unwrap();
+        });
+        let waker = completion
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker group did not finish while the reporter held a waker");
+        waker.wake();
+    }
+
+    #[test]
+    fn worker_completion_is_recorded_even_if_the_wake_channel_is_full() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let (sender, updates) = sync_channel(1);
+        let waker = ProgressWaker(sender);
+        let completion = Completion {
+            finished: Arc::clone(&finished),
+            waker: waker.clone(),
+        };
+        waker.wake();
+        drop(completion);
+        updates.try_recv().unwrap();
+        assert!(finished.load(Ordering::Acquire));
+        assert!(updates.try_recv().is_err());
     }
 
     #[test]
@@ -236,9 +336,9 @@ mod tests {
                     ready.wait();
                 })
             },
-            |_| {
+            |_, _| {
                 ready.wait();
-                Some(Duration::from_secs(30))
+                ControlFlow::Continue(Some(Duration::from_secs(30)))
             },
         );
         assert!(start.elapsed() < Duration::from_secs(5));

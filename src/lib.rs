@@ -266,7 +266,7 @@ pub trait Model: Sized {
     fn explore(&self, address: impl std::net::ToSocketAddrs) -> std::io::Result<()>
     where
         Self::Action: Debug + Clone + PartialEq,
-        Self::State: Debug + Hash + Clone + PartialEq,
+        Self::State: Debug + Clone + PartialEq,
     {
         explorer::serve(address, self)
     }

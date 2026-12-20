@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use stateright::{
     DfsChecker, Model, Property, Specification,
     actor::{Actor, ActorModel, Id, Network, spawn},
+    explorer,
     report::WriteReporter,
 };
 
@@ -178,11 +179,12 @@ fn properties() -> [Property<'static, <LwwModel as Model>::State>; 1] {
 }
 
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
+    const DEFAULT_DEPTH: usize = 8;
     let mut args = pico_args::Arguments::from_env();
     match args.subcommand()?.as_deref() {
         Some("check") => {
             let client_count = args.opt_free_from_str()?.unwrap_or(2);
-            let depth = args.opt_free_from_str()?.unwrap_or(8);
+            let depth = args.opt_free_from_str()?.unwrap_or(DEFAULT_DEPTH);
             let model = build_model(client_count);
             DfsChecker::default()
                 .target_max_depth(depth)
@@ -200,7 +202,12 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "Exploring state space for last-writer-wins register with {client_count} clients on {address}."
             );
-            build_model(client_count).explore(address)?;
+            let model = build_model(client_count);
+            explorer::serve_with_check(address, |reporter| {
+                DfsChecker::default()
+                    .target_max_depth(DEFAULT_DEPTH)
+                    .check_with_reporter(&model, &Specification::new(&properties()), reporter)
+            })?;
         }
         Some("spawn") => {
             let port = 3000;

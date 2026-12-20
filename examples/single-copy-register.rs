@@ -6,7 +6,7 @@ use stateright::actor::{Actor, ActorModel, Id, Network, Out};
 use stateright::report::WriteReporter;
 use stateright::semantics::LinearizabilityTester;
 use stateright::semantics::register::Register;
-use stateright::{DfsChecker, Model, Property, Specification};
+use stateright::{DfsChecker, Model, Property, Specification, explorer};
 use std::borrow::Cow;
 
 type RequestId = u64;
@@ -189,7 +189,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network,
             }
             .into_model();
-            model.explore(address)?;
+            explorer::serve_with_check(address, |reporter| {
+                DfsChecker::default().check_with_reporter(
+                    &model,
+                    &Specification::new(&properties()),
+                    reporter,
+                )
+            })?;
         }
         Some("spawn") => {
             let port = 3000;

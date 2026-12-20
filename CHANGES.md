@@ -23,17 +23,22 @@
   no counterexample to an invariant. The verdict is now `Unknown` in
   that case. A simulation can still disprove an invariant by finding a
   counterexample or satisfy a `sometimes` property by finding an example.
-- Use `check_with_reporter` to observe progress on the calling thread.
-  Progress callbacks receive a `&Report` with the current verdicts.
-  The default interval is one second. Return `ControlFlow::Break(())`
-  to stop early. Pass `WriteReporter::stdout()` to print progress and
-  final results automatically, even when the check finishes between updates.
-- A worker panic stops its peers and propagates the original payload to
-  the caller. Timeouts can interrupt a simulation during a long trace.
-- Use `model.explore(address)?;` instead of
-  `model.checker().serve(address)` to browse a model in Explorer.
-  Explorer temporarily supports manual browsing only. Run BFS or DFS
-  separately to check properties.
+
+### Progress reporting and cancellation
+
+- Progress reporters run on the calling thread, receive periodic or on-demand
+  updates with current property verdicts, and can request early cancellation.
+- Timeouts can interrupt a simulation during a long trace. If a worker
+  panics, the checker stops its peers and propagates the panic to the caller.
+
+### Explorer
+
+- Use `model.explore(address)?;` in place of `model.checker().serve(address)`
+  for manual exploration. Explorer can also evaluate state predicates as
+  you browse, show live discoveries during a check, and keep the final
+  report available afterward.
+- Browsing no longer requires states to implement `Hash`. The `/.states`
+  endpoint no longer returns fingerprints.
 - Removed `CheckerBuilder::spawn_on_demand`, `Checker::check_fingerprint`,
   and `Checker::run_to_completion`.
 

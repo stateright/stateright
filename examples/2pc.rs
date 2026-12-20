@@ -4,7 +4,7 @@
 
 use stateright::report::WriteReporter;
 use stateright::{
-    DfsChecker, Model, Property, Representative, Rewrite, RewritePlan, Specification,
+    DfsChecker, Model, Property, Representative, Rewrite, RewritePlan, Specification, explorer,
 };
 use std::collections::BTreeSet;
 use std::hash::Hash;
@@ -235,7 +235,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "Exploring state space for two phase commit with {rm_count} resource managers on {address}."
             );
-            TwoPhaseSys { rms: 0..rm_count }.explore(address)?;
+            let model = TwoPhaseSys { rms: 0..rm_count };
+            explorer::serve_with_check(address, |reporter| {
+                DfsChecker::default().check_with_reporter(
+                    &model,
+                    &Specification::new(&properties()),
+                    reporter,
+                )
+            })?;
         }
         _ => {
             println!("USAGE:");

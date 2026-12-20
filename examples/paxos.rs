@@ -54,7 +54,7 @@ use stateright::semantics::LinearizabilityTester;
 use stateright::semantics::register::Register;
 use stateright::util::{HashableHashMap, HashableHashSet};
 use stateright::{
-    BfsChecker, DfsChecker, Model, Property, Simulator, Specification, UniformChooser,
+    BfsChecker, DfsChecker, Model, Property, Simulator, Specification, UniformChooser, explorer,
 };
 use std::borrow::Cow;
 use std::time::Duration;
@@ -446,7 +446,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network,
             }
             .into_model();
-            model.explore(address)?;
+            explorer::serve_with_check(address, |reporter| {
+                DfsChecker::default().check_with_reporter(
+                    &model,
+                    &Specification::new(&properties()),
+                    reporter,
+                )
+            })?;
         }
         Some("spawn") => {
             let port = 3000;

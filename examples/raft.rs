@@ -1,6 +1,6 @@
 use stateright::actor::{Actor, ActorModel, Id, Network, Out, model_timeout};
 use stateright::report::WriteReporter;
-use stateright::{BfsChecker, Model, Property, Specification};
+use stateright::{BfsChecker, DfsChecker, Model, Property, Specification, explorer};
 use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::{BTreeSet, HashSet};
@@ -500,11 +500,12 @@ fn properties() -> [Property<'static, <RaftModel as Model>::State>; 4] {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info")); // `RUST_LOG=${LEVEL}` env variable to override
 
+    const DEFAULT_DEPTH: usize = 12;
     let mut args = pico_args::Arguments::from_env();
     match args.subcommand()?.as_deref() {
         Some("check") => {
             let server_count = args.opt_free_from_str()?.unwrap_or(3);
-            let depth = args.opt_free_from_str()?.unwrap_or(12);
+            let depth = args.opt_free_from_str()?.unwrap_or(DEFAULT_DEPTH);
             let network = args
                 .opt_free_from_str()?
                 .unwrap_or(Network::new_unordered_nonduplicating([]));
@@ -536,7 +537,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network,
             }
             .into_model();
-            model.explore(address)?;
+            explorer::serve_with_check(address, |reporter| {
+                DfsChecker::default()
+                    .target_max_depth(DEFAULT_DEPTH)
+                    .check_with_reporter(&model, &Specification::new(&properties()), reporter)
+            })?;
         }
         _ => {
             println!("USAGE:");

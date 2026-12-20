@@ -8,6 +8,10 @@
 //! - Implement [`ProgressReporter`] to choose the reporting interval or
 //!   handle both progress and completion.
 //!
+//! For on-demand updates, share the [`ProgressWaker`] received by
+//! [`ProgressReporter::set_waker`] with another thread. For example,
+//! Explorer wakes the reporting thread when an HTTP request arrives.
+//!
 //! Reporters run on the calling thread, so they can borrow local data
 //! without synchronization.
 //!
@@ -49,21 +53,48 @@
 //! ```
 
 use crate::{Model, Report};
-use std::{fmt::Debug, hash::Hash, io::Write, ops::ControlFlow, time::Duration};
+use std::fmt::Debug;
+use std::hash::Hash;
+use std::io::Write;
+use std::ops::ControlFlow;
+use std::sync::mpsc::SyncSender;
+use std::time::Duration;
+
+/// Lets another thread request a progress update.
+///
+/// Implement [`ProgressReporter::set_waker`] on your reporter to receive
+/// this handle before the first progress update, if there is one.
+#[derive(Clone, Debug)]
+pub struct ProgressWaker(pub(crate) SyncSender<()>);
+
+impl ProgressWaker {
+    /// Request an update without waiting for [`ProgressReporter::progress`]
+    /// to run. One update can satisfy several requests.
+    pub fn wake(&self) {
+        // No need to retry if an update is already pending or the check has ended.
+        let _ = self.0.try_send(());
+    }
+}
 
 /// Receives progress snapshots on the calling thread. Return
 /// [`ControlFlow::Break`] to request cooperative cancellation. Workers
 /// finish any in-flight model callbacks before the check returns.
 pub trait ProgressReporter<M: Model> {
+    /// Called once before the first progress update, if there is one. A reporter
+    /// can share this handle with a thread that receives requests for fresh results.
+    fn set_waker(&mut self, _waker: ProgressWaker) {}
+
     /// Inspect a snapshot while workers may continue checking.
     fn progress(&mut self, snapshot: &Report<'_, M>) -> ControlFlow<()>;
     /// Called once after all workers join, including
     /// after cancellation or a check with no progress updates.
     fn finish(&mut self, _report: &Report<'_, M>) {}
 
-    /// Wait one second between updates by default. The first can arrive immediately.
-    fn interval(&self) -> Duration {
-        Duration::from_secs(1)
+    /// The first update can arrive immediately. After each update, wait for
+    /// [`ProgressWaker::wake`], worker completion, or the specified interval
+    /// (one second by default). Return `None` to disable periodic updates.
+    fn interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(1))
     }
 }
 impl<M: Model, F: FnMut(&Report<'_, M>) -> ControlFlow<()>> ProgressReporter<M> for F {
@@ -76,6 +107,10 @@ impl<M: Model, F: FnMut(&Report<'_, M>) -> ControlFlow<()>> ProgressReporter<M> 
 // A blanket implementation for &mut R would overlap with the
 // implementation for mutable closures.
 impl<M: Model> ProgressReporter<M> for &mut (dyn ProgressReporter<M> + '_) {
+    fn set_waker(&mut self, waker: ProgressWaker) {
+        (**self).set_waker(waker);
+    }
+
     fn progress(&mut self, snapshot: &Report<'_, M>) -> ControlFlow<()> {
         (**self).progress(snapshot)
     }
@@ -84,7 +119,7 @@ impl<M: Model> ProgressReporter<M> for &mut (dyn ProgressReporter<M> + '_) {
         (**self).finish(report)
     }
 
-    fn interval(&self) -> Duration {
+    fn interval(&self) -> Option<Duration> {
         (**self).interval()
     }
 }
@@ -340,8 +375,8 @@ mod test {
     fn cancellation_preserves_established_verdicts() {
         struct Cancel<'a>(&'a mut Vec<Status>);
         impl ProgressReporter<Chain<'static>> for Cancel<'_> {
-            fn interval(&self) -> Duration {
-                Duration::from_millis(1)
+            fn interval(&self) -> Option<Duration> {
+                Some(Duration::from_millis(1))
             }
 
             fn progress(&mut self, r: &Report<'_, Chain<'static>>) -> ControlFlow<()> {
@@ -442,23 +477,35 @@ mod test {
     }
 
     #[test]
-    fn final_report_outlives_the_borrowed_reporter() {
-        fn run_with_reporter<'a, M: Model + 'a>(
-            check: impl FnOnce(&mut dyn ProgressReporter<M>) -> Report<'a, M>,
-        ) -> Report<'a, M> {
+    fn borrowed_reporter_can_request_updates_and_cancel() {
+        fn run_with_reporter<'m, M: Model + 'm>(
+            check: impl FnOnce(&mut dyn ProgressReporter<M>) -> Report<'m, M>,
+        ) -> Report<'m, M> {
             struct TestReporter<'s> {
                 updates: usize,
+                waker: Option<ProgressWaker>,
                 finishes: &'s mut usize,
             }
 
             impl<M: Model> ProgressReporter<M> for TestReporter<'_> {
-                fn interval(&self) -> Duration {
-                    Duration::from_millis(20)
+                fn set_waker(&mut self, waker: ProgressWaker) {
+                    self.waker = Some(waker);
+                }
+
+                fn interval(&self) -> Option<Duration> {
+                    None
                 }
 
                 fn progress(&mut self, _: &Report<'_, M>) -> ControlFlow<()> {
                     self.updates += 1;
-                    ControlFlow::Break(())
+                    if self.updates == 1 {
+                        // With periodic updates disabled, wake() requests the
+                        // second call to progress, where we cancel the check.
+                        self.waker.as_ref().unwrap().wake();
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
                 }
 
                 fn finish(&mut self, report: &Report<'_, M>) {
@@ -470,10 +517,11 @@ mod test {
             let mut finishes = 0;
             let mut reporter = TestReporter {
                 updates: 0,
+                waker: None,
                 finishes: &mut finishes,
             };
             let report = check(&mut reporter);
-            assert_eq!(reporter.updates, 1);
+            assert_eq!(reporter.updates, 2);
             assert_eq!(finishes, 1);
             report
         }
@@ -481,10 +529,7 @@ mod test {
         let limit = usize::MAX;
         let model = Chain { limit: &limit };
         let report = run_with_reporter(|reporter| {
-            assert_eq!(
-                ProgressReporter::interval(&reporter),
-                Duration::from_millis(20)
-            );
+            assert_eq!(ProgressReporter::interval(&reporter), None);
             DfsChecker::default()
                 .timeout(Duration::from_secs(5))
                 .check_with_reporter(&model, &Specification::new(&[]), reporter)

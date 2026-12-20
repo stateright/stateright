@@ -536,6 +536,10 @@ mod test {
             )
             .discovery("below 2")
             .unwrap();
+        assert_eq!(
+            Path::try_from_indices(&Ignores, [0, 0, 2]).as_ref(),
+            Some(&path)
+        );
         assert_eq!(path.into_actions(), vec![IgnoreFirst, Finish]);
     }
 

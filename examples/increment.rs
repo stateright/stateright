@@ -105,7 +105,7 @@
 //! ```
 
 use stateright::{
-    DfsChecker, Model, Property, Representative, Specification, report::WriteReporter,
+    DfsChecker, Model, Property, Representative, Specification, explorer, report::WriteReporter,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -233,7 +233,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "Exploring the state space of increment_lock with {thread_count} threads on {address}."
             );
-            State::new(thread_count).explore(address)?;
+            let model = State::new(thread_count);
+            explorer::serve_with_check(address, |reporter| {
+                DfsChecker::default().check_with_reporter(
+                    &model,
+                    &Specification::new(&properties()),
+                    reporter,
+                )
+            })?;
         }
         _ => {
             println!("USAGE:");

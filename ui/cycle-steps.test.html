@@ -1,0 +1,33 @@
+<!doctype html>
+<!-- Serve ui/ with a static HTTP server and open this page. -->
+<title>Explorer cycle step numbering</title>
+<output>Running</output>
+<iframe hidden></iframe>
+<script type="module">
+    const frame = document.querySelector('iframe');
+    const output = document.querySelector('output');
+    const page = await (await fetch('index.htm')).text();
+    frame.onload = () => {
+        const {app, Step} = frame.contentWindow;
+        const initial = new Step({actionIndex: 0, prevStep: Step.PRE_INIT});
+        app.farthestStep(new Step({action: 'Advance', actionIndex: 0, prevStep: initial}));
+        const doc = frame.contentDocument;
+        const list = doc.querySelector('.path-list');
+        for (const [loopStart, action] of [[0, 'Init 0'], [1, 'Advance'], [null, null]]) {
+            const properties = [{name: 'goal', verdict: 'Violated', path: '0/0', loopStart}];
+            app.check({status: 'Conclusive', states: 2, unique: 2, depth: 2, properties});
+            const label = doc.querySelector('nav section li span:last-child').textContent;
+            const steps = Array.from(list.children, item => item.textContent.trim());
+            const expected = action === null ? '' : 'Cycle starts at step ' + (list.start + steps.indexOf(action));
+            if (label !== expected) {
+                output.textContent = `Failed for ${loopStart}: expected "${expected}", got "${label}"`;
+                return;
+            }
+        }
+        output.textContent = 'Passed';
+    };
+    // Supply the initial requests locally so no checker or Explorer server is needed.
+    frame.srcdoc = page.replace('<head>', `<head><script>
+        window.fetch = async url => ({json: () => url === '/.status' ? {model: 'Test'} : []});
+    <\/script>`);
+</script>

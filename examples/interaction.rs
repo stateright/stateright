@@ -5,7 +5,9 @@ use std::borrow::Cow;
 
 use choice::{Choice, choice};
 use stateright::actor::{Actor, ActorModel, Id, Out, model_timeout};
-use stateright::{BfsChecker, Model, Property, Specification, report::WriteReporter};
+use stateright::{
+    BfsChecker, DfsChecker, Model, Property, Specification, explorer, report::WriteReporter,
+};
 
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -34,25 +36,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .or(),
         );
 
+    let properties = [Property::eventually(
+        "success",
+        &|state: &<InteractionModel as Model>::State| {
+            state.actor_states.iter().any(state_filter_success)
+        },
+    )];
+    let spec = Specification::new(&properties);
+    // The counter can grow with each request.
+    const MAX_DEPTH: usize = 30;
+
     match args.subcommand()?.as_deref() {
         Some("check") => {
             let report = BfsChecker::parallel()
-                .target_max_depth(30) // To ensure termination of the checker, since the state space is very loosely bounded.
-                .check_with_reporter(
-                    &model,
-                    &Specification::new(&[Property::eventually("success", &|state| {
-                        state.actor_states.iter().any(state_filter_success)
-                    })]),
-                    WriteReporter::stdout(),
-                );
-
+                .target_max_depth(MAX_DEPTH)
+                .check_with_reporter(&model, &spec, WriteReporter::stdout());
             report.assert_properties();
         }
-
         Some("explore") => {
-            model.explore("0:3000")?;
+            explorer::serve_with_check("0:3000", |reporter| {
+                DfsChecker::default()
+                    .target_max_depth(MAX_DEPTH)
+                    .check_with_reporter(&model, &spec, reporter)
+            })?;
         }
-
         _ => {
             println!("USAGE:");
             println!("  ./interaction check");
@@ -62,8 +69,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// We use this helper function to improve readability of check_discovery.
-// It also shows how to use the choice! macro for destructuring.
 fn state_filter_success(s: &Arc<choice![InputState, CounterState]>) -> bool {
     match s.as_ref() {
         choice!(0 -> v) => v.success, // Client

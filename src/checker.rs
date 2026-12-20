@@ -12,12 +12,13 @@ mod visitor;
 mod worker_group;
 
 use crate::has_discoveries::HasDiscoveries;
-pub use crate::report::ProgressReporter;
+pub use crate::report::{ProgressReporter, ProgressWaker};
 use crate::{Expectation, Fairness, Model, Predicate, Property, Specification, SpecificationFor};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -584,14 +585,19 @@ where
     let run = worker_group::run(
         &context.shutdown.stop,
         |workers| start(workers, context),
-        |run| {
-            let reporter = reporter.as_deref_mut()?;
+        |run, waker| {
+            let Some(reporter) = reporter.as_deref_mut() else {
+                return ControlFlow::Break(());
+            };
+            if let Some(waker) = waker {
+                reporter.set_waker(waker);
+            }
             report.update(run, began.elapsed(), context);
             if reporter.progress(&report).is_break() {
                 context.shutdown.request(StopReason::Cancelled);
-                return None;
+                return ControlFlow::Break(());
             }
-            Some(reporter.interval())
+            ControlFlow::Continue(reporter.interval())
         },
     );
     report.update(&run, began.elapsed(), context);
@@ -1628,10 +1634,9 @@ mod test_path {
         ]);
         let path = Path::from_action_indices(&model, action_indices.clone());
         assert_eq!(path.last_state(), &(2, 1));
-        assert_eq!(
-            path.last_state(),
-            &Path::final_state(&model, action_indices).unwrap()
-        );
+        assert_eq!(Some(path), Path::try_from_indices(&model, action_indices));
+        assert_eq!(Path::try_from_indices(&model, []), None);
+        assert_eq!(Path::try_from_indices(&model, [0, usize::MAX]), None);
     }
 }
 

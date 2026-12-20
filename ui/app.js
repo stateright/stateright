@@ -1,11 +1,12 @@
 /// Represents a model step. Only loads next steps on demand.
-function Step({action, outcome, state, actionIndex, prevStep, svg}) {
+function Step({action, outcome, state, actionIndex, prevStep, svg, properties = []}) {
     let step = this;
 
     step.action = action || `Init ${actionIndex !== undefined ? actionIndex : 'unknown'}`;
     step.outcome = outcome;
     step.state = state;
     step.svg = svg;
+    step.properties = properties;
     step.actionIndex = actionIndex;
     step.prevStep = prevStep;
 
@@ -46,6 +47,7 @@ function Step({action, outcome, state, actionIndex, prevStep, svg}) {
                     outcome: nextStep.outcome,
                     state: nextStep.state,
                     svg: nextStep.svg,
+                    properties: nextStep.properties,
                     actionIndex: nextStep.actionIndex,
                     prevStep: step,
                 }));
@@ -102,9 +104,23 @@ function App() {
 
     window.onhashchange = prepareView;
     window.onhashchange();
-    fetch('/.status')
-        .then(response => response.json())
-        .then(({model}) => app.model(model.replace(/[0-9A-Za-z_]+::/g, '')));
+    app.check = ko.observable();
+    refreshStatus();
+
+    async function refreshStatus() {
+        try {
+            const response = await fetch('/.status', {cache: 'no-store'});
+            const {model, check} = await response.json();
+            app.model(model.replace(/[0-9A-Za-z_]+::/g, ''));
+            app.check(check);
+            if (check && check.running) {
+                setTimeout(refreshStatus, 1000);
+            }
+        } catch (err) {
+            console.warn('Failed to fetch check status. Retrying.', err);
+            setTimeout(refreshStatus, 1000);
+        }
+    }
 
     async function prepareView() {
         let hash = window.location.hash;

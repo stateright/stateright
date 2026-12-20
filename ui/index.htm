@@ -22,6 +22,26 @@
             <h2>Model</h2>
             <p data-bind="text: model"></p>
 
+            <section data-bind="with: check">
+                <h2>Check Results</h2>
+                <strong data-bind="text: status"></strong>
+                <div>
+                    <span data-bind="text: states.toLocaleString()"></span> states,
+                    <span data-bind="visible: unique !== null, text: unique === null ? '' : unique.toLocaleString() + ' unique,'"></span>
+                    depth <span data-bind="text: depth"></span>
+                </div>
+                <ul data-bind="foreach: properties">
+                    <li>
+                        <span data-bind="text: name"></span> —
+                        <strong data-bind="text: verdict"></strong>
+                        <a data-bind="visible: path, attr: {href: '#/steps/' + path},
+                                      text: verdict === 'Violated' ? 'Counterexample' : 'Example'"></a>
+                        <!-- The numbered list starts with Pre-init, then state index 0. -->
+                        <span data-bind="text: loopStart === null ? '' : 'Cycle starts at step ' + (loopStart + 2)"></span>
+                    </li>
+                </ul>
+            </section>
+
             <h2>Path of Actions</h2>
             <ol class="path-list" data-bind="foreach: farthestStep().pathSteps()">
                 <li>
@@ -64,6 +84,12 @@
                     Compact?
                 </label>
             </div>
+            <section data-bind="visible: selectedStep().properties.length">
+                <h2>State Verdicts</h2>
+                <ul data-bind="foreach: selectedStep().properties">
+                    <li><span data-bind="text: name"></span> — <strong data-bind="text: verdict"></strong></li>
+                </ul>
+            </section>
             <div class="color-dark font-code hscroll margin-bottom-small padding-small rounded"
                  data-bind="html: selectedStep().svg, visible: selectedStep().svg">SVG</div>
             <div class="font-code font-small color-dark margin-bottom-small padding-small rounded"

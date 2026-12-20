@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use stateright::actor::{Actor, ActorModel, Id, Network, Out, model_peers, model_timeout};
 use stateright::report::WriteReporter;
-use stateright::{DfsChecker, Model, Specification};
+use stateright::{DfsChecker, Specification, explorer};
 use std::borrow::Cow;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -152,7 +152,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network,
             }
             .into_model();
-            model.explore(address)?;
+            explorer::serve_with_check(address, |reporter| {
+                DfsChecker::default().check_with_reporter(
+                    &model,
+                    &Specification::new(&[]),
+                    reporter,
+                )
+            })?;
         }
         _ => {
             println!("USAGE:");
