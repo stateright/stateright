@@ -227,11 +227,16 @@ where
             );
         }
 
-        // spawn a thread to forward the fingerprints to check
         handles.push(std::thread::spawn(move || {
-            for fingerprint in controlflow_to_check_receiver {
+            for command in controlflow_to_check_receiver {
                 for sender in &controlflow_channels {
-                    let _ = sender.send(fingerprint);
+                    let _ = sender.send(command);
+                }
+                // Workers stop listening after RunToCompletion. Waiting for the
+                // channel to close would deadlock join(), since the checker
+                // still owns the sender.
+                if matches!(command, ControlFlow::RunToCompletion) {
+                    break;
                 }
             }
         }));
@@ -497,6 +502,24 @@ mod test {
     use crate::test_util::dgraph::DGraph;
     use crate::test_util::linear_equation_solver::*;
     use crate::*;
+
+    #[test]
+    fn join_returns_after_run_to_completion() {
+        let (finished, completion) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let checker = DGraph::with_property(Property::sometimes("reached", |_, s| *s == 1))
+                .with_path(vec![0, 1])
+                .checker()
+                .spawn_on_demand();
+            checker.run_to_completion();
+            checker.join().assert_discovery("reached", vec![1]);
+            finished.send(()).unwrap();
+        });
+
+        completion
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("on-demand checker did not finish");
+    }
 
     #[test]
     fn can_discover_a_dead_end_after_a_leads_to_trigger() {
