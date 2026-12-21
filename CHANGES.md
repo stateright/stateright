@@ -2,27 +2,54 @@
 
 ## Unreleased
 
-- Pass a `Specification` to each check. Move properties and fairness
-  assumptions out of `Model` and replace `ActorModel::property` calls
-  with entries in the specification. Property predicates take a state,
-  and fairness predicates take an action. Both can borrow local data.
-  Use `Specification::new(&[])` to traverse the state space without
-  checking properties.
-- `Property` is now parameterized by the state type, and `Fairness` by
-  the action type.
-- Checks now borrow the model and return a report after all workers stop.
+### Specifications and model checking
+
+- Stateright now requires Rust 1.85 or later and uses the Rust 2024 edition.
+- Properties and fairness assumptions are now defined in a `Specification`,
+  allowing the same model to be checked against different specifications.
+- Removed `Model::properties` and `ActorModel::property`.
+- Property predicates take a state, and fairness predicates take an action.
+  Both can borrow local data. `Property` is parameterized by the state type
+  and `Fairness` by the action type.
+- Checks borrow the model and return a report after all workers stop.
   Replace `model.checker().spawn_bfs().join()` with `model.check(&spec)`.
-  Breadth-first search, depth-first search, and simulation each
-  default to one search worker. Use `parallel()` to run with more workers.
-- `Report::verdict` distinguishes satisfied, violated, and unknown
-  properties. `Report::status` indicates whether a completed search was
-  exhaustive, conclusive, or incomplete.
-- `assert_properties()` and `assert_no_discovery(name)` now panic when
-  the search hasn't established the requested result.
-- Previously, `assert_properties()` could pass after a simulation found
-  no counterexample to an invariant. The verdict is now `Unknown` in
-  that case. A simulation can still disprove an invariant by finding a
-  counterexample or satisfy a `sometimes` property by finding an example.
+  Breadth-first search, depth-first search, and simulation support parallel
+  execution and default to one search worker.
+
+### Liveness and reachability
+
+- `leads_to` checks that each occurrence of a trigger eventually gets a
+  response. `always_reachable` checks that a goal remains possible from
+  every reachable state. For example, can the system always be reset?
+  ([@ZeroDayTea])
+- Liveness checks support weak and strong fairness assumptions on classes
+  of actions. ([@ZeroDayTea])
+- BFS and DFS now detect `eventually` violations on cycles and on paths
+  that converge at a previously visited state. Counterexamples show where
+  the cycle begins. ([@ZeroDayTea])
+- Fixed false liveness violations in simulations using symmetry reduction,
+  including cases where the response occurs on the next trip around a cycle.
+- `always_reachable` requires BFS or DFS. The simulator rejects specifications
+  containing this property before starting.
+
+### Results and correctness
+
+- `Report::verdict` distinguishes satisfied, violated, and unknown properties.
+  `Report::status` indicates whether a completed search was exhaustive,
+  conclusive, or incomplete.
+- `assert_properties()` and `assert_no_discovery(name)` now panic when the
+  search hasn't established the requested result. Previously, a simulation
+  could pass an invariant check simply because it found no counterexample.
+  The verdict in that case is now `Unknown`. A simulation can still disprove
+  an invariant or find an example that satisfies a `sometimes` property.
+- Checkers retain the first discovery for each property. With one search
+  worker, BFS now reports a shortest path for `always` and `sometimes`
+  discoveries even when the search continues. ([@ZeroDayTea])
+- Simulation paths now replay correctly after ignored actions. Simulations
+  also avoid rebuilding paths for fairness checks when no eventuality is
+  pending. ([@ZeroDayTea])
+- Fixed state hashing in the Raft example and preserved collection boundaries
+  when hashing `HashableHashSet` and `HashableHashMap` values.
 
 ### Progress reporting and cancellation
 
@@ -41,6 +68,21 @@
   endpoint no longer returns fingerprints.
 - Removed `CheckerBuilder::spawn_on_demand`, `Checker::check_fingerprint`,
   and `Checker::run_to_completion`.
+
+### Development
+
+- Updated `rand` to 0.10 and removed the `lazy_static` and `num_cpus`
+  development dependencies.
+- Refreshed the Nix development shell and expanded CI checks.
+- Fixed lifetime warnings in the actor network code on Rust 1.90.
+  ([@evanj])
+
+### Contributors
+
+Thanks to [@evanj] and [@ZeroDayTea] for their contributions to this release.
+
+[@evanj]: https://github.com/evanj
+[@ZeroDayTea]: https://github.com/ZeroDayTea
 
 ## 0.31.0
 
