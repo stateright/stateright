@@ -48,6 +48,7 @@
 - Simulation paths now replay correctly after ignored actions. Simulations
   also avoid rebuilding paths for fairness checks when no eventuality is
   pending. ([@ZeroDayTea])
+- Checker path replay reuses its action buffer and moves states when possible.
 - Fixed state hashing in the Raft example and preserved collection boundaries
   when hashing `HashableHashSet` and `HashableHashMap` values.
 

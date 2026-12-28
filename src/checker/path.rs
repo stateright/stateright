@@ -53,15 +53,13 @@ Available init state indices (none of which match): {:?}"#,
                 );
             })
             .clone();
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(indices.len() + 1);
+        let mut actions = Vec::new();
         while let Some(action_index) = indices.pop_front() {
-            let mut actions = Vec::new();
             model.actions(&last_state, &mut actions);
-            let action = actions
-                .get(action_index)
-                .unwrap_or_else(|| {
-                    panic!(
-                        r#"
+            if action_index >= actions.len() {
+                panic!(
+                    r#"
 Unable to reconstruct a `Path` based on action indices from states visited earlier. {}
 previous state(s) of the path were able to be reconstructed, but no action has the next
 index ({:?}). This usually happens when `Model::actions` or `Model::next_state` vary even
@@ -73,17 +71,18 @@ inadvertent. For example, iterating over a `HashMap` or `HashableHashMap` does n
 the same order (depending on the random seed), which can lead to unexpected nondeterminism.
 
 Available action indices (none of which match): {:?}"#,
-                        1 + output.len(),
-                        action_index,
-                        (0..actions.len()).collect::<Vec<_>>()
-                    );
-                })
-                .clone();
-            output.push((last_state.clone(), Some(action.clone())));
-
-            if let Some(next_state) = model.next_state(&last_state, action.clone()) {
-                last_state = next_state;
+                    1 + output.len(),
+                    action_index,
+                    (0..actions.len()).collect::<Vec<_>>()
+                );
             }
+            let action = actions.swap_remove(action_index);
+            let previous = match model.next_state(&last_state, action.clone()) {
+                Some(next_state) => std::mem::replace(&mut last_state, next_state),
+                None => last_state.clone(),
+            };
+            output.push((previous, Some(action)));
+            actions.clear();
         }
         output.push((last_state, None));
         Path(output, None)
