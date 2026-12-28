@@ -3,8 +3,7 @@
 use crate::checker::{CheckContext, Discovery, Expectation, Path, Run, StopReason, liveness};
 use crate::job_market::JobBroker;
 use crate::{CheckerVisitor, Fingerprint, Model, Property, fingerprint};
-use dashmap::DashMap;
-use dashmap::mapref::entry::Entry;
+use dashmap::{DashMap, DashSet};
 use nohash_hasher::NoHashHasher;
 use std::collections::VecDeque;
 use std::hash::{BuildHasherDefault, Hash};
@@ -18,15 +17,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) struct BfsRun {
     state_count: Arc<AtomicUsize>,
     max_depth: Arc<AtomicUsize>,
-    generated:
-        Arc<DashMap<Fingerprint, Option<Fingerprint>, BuildHasherDefault<NoHashHasher<u64>>>>,
-    // In the original fingerprint-based Path construction, the value type of `discovery` was a
-    // single fingerprint since the path could be reconstructed in reverse using the parent
-    // relationships in `generated`. However, with action indices encoding, this is not possible,
-    // so we must store a Vec (like in dfs.rs), with the loop start of a path ending in a cycle.
+    generated: Arc<DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>>,
     discoveries: Arc<DashMap<&'static str, Discovery>>,
 }
-type Job<State> = (State, Fingerprint, NonZeroUsize, Vec<usize>);
+type Job<State> = (State, NonZeroUsize, Vec<usize>);
 
 impl BfsRun {
     pub(crate) fn spawn<'s, M>(
@@ -54,19 +48,16 @@ impl BfsRun {
         let state_count = Arc::new(AtomicUsize::new(init_states.len()));
         let max_depth = Arc::new(AtomicUsize::new(0));
         let generated = Arc::new({
-            let generated = DashMap::default();
+            let generated = DashSet::default();
             for s in &init_states {
-                generated.insert(fingerprint(s), None);
+                generated.insert(fingerprint(s));
             }
             generated
         });
         let pending: VecDeque<_> = init_states
             .into_iter()
             .enumerate()
-            .map(|(i, s)| {
-                let fp = fingerprint(&s);
-                (s, fp, NonZeroUsize::new(1).unwrap(), vec![i])
-            })
+            .map(|(i, s)| (s, NonZeroUsize::new(1).unwrap(), vec![i]))
             .collect();
         let discoveries = Arc::new(DashMap::default());
 
@@ -176,11 +167,7 @@ impl BfsRun {
     fn check_block<M: Model>(
         context: &CheckContext<'_, '_, M>,
         state_count: &AtomicUsize,
-        generated: &DashMap<
-            Fingerprint,
-            Option<Fingerprint>,
-            BuildHasherDefault<NoHashHasher<u64>>,
-        >,
+        generated: &DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>,
         pending: &mut VecDeque<Job<M::State>>,
         discoveries: &DashMap<&'static str, Discovery>,
         visitor: &Option<Arc<dyn CheckerVisitor<M> + Send + Sync>>,
@@ -202,7 +189,7 @@ impl BfsRun {
             }
             max_count -= 1;
 
-            let (state, state_fp, max_depth, action_path) = match pending.pop_back() {
+            let (state, max_depth, action_path) = match pending.pop_back() {
                 None => return,
                 Some(pair) => pair,
             };
@@ -293,18 +280,13 @@ impl BfsRun {
                 state_count.fetch_add(1, Ordering::Relaxed);
 
                 // Skip if already generated.
-                let next_fingerprint = fingerprint(&next_state);
-                match generated.entry(next_fingerprint) {
-                    Entry::Vacant(next_entry) => {
-                        next_entry.insert(Some(state_fp));
-                    }
-                    Entry::Occupied(_) => continue,
+                if !generated.insert(fingerprint(&next_state)) {
+                    continue;
                 }
 
                 // Otherwise further checking is applicable.
                 pending.push_front((
                     next_state,
-                    next_fingerprint,
                     NonZeroUsize::new(max_depth.get() + 1).unwrap(),
                     next_action_path,
                 ));

@@ -5,6 +5,7 @@
 ### Specifications and model checking
 
 - Stateright now requires Rust 1.85 or later and uses the Rust 2024 edition.
+- Breadth-first search records visited states in a set of fingerprints.
 - Properties and fairness assumptions are now defined in a `Specification`,
   allowing the same model to be checked against different specifications.
 - Removed `Model::properties` and `ActorModel::property`.
