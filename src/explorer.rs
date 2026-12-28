@@ -19,7 +19,6 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::any::type_name;
-use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::fs;
 use std::io;
@@ -38,12 +37,11 @@ use tiny_http::{Method, Request, Response, ResponseBox, Server, StatusCode};
 /// [`Model::explore`] calls this function with the model as its second argument.
 ///
 /// ```no_run
-/// use stateright::Model;
+/// use stateright::{Model, restrict};
 ///
-/// #[derive(Debug, Clone, PartialEq, Eq)]
+/// #[derive(Debug, Clone)]
 /// enum FizzBuzzAction { Fizz, Buzz, FizzBuzz }
-/// #[derive(Clone)]
-/// struct FizzBuzzModel { max: usize }
+/// struct FizzBuzzModel;
 ///
 /// impl Model for FizzBuzzModel {
 ///     type State = Vec<(usize, Option<FizzBuzzAction>)>;
@@ -68,12 +66,9 @@ use tiny_http::{Method, Request, Response, ResponseBox, Server, StatusCode};
 ///         state.push((state.len(), action));
 ///         Some(state)
 ///     }
-///     fn within_boundary(&self, state: &Self::State) -> bool {
-///         state.len() <= self.max
-///     }
 /// }
 ///
-/// FizzBuzzModel { max: 30 }.explore("localhost:3000")?;
+/// restrict(&FizzBuzzModel, |s| s.len() <= 30).explore("localhost:3000")?;
 /// # Ok::<(), std::io::Error>(())
 /// ```
 ///
@@ -85,7 +80,7 @@ use tiny_http::{Method, Request, Response, ResponseBox, Server, StatusCode};
 /// - `GET /.states` returns available initial states and their indices.
 /// - `GET /.states/{init_state_index}/{action_index1}/{action_index2}/...` follows the specified
 ///   path and returns each available action, its index, and the resulting state, if any.
-/// - `GET /.states/.../{invalid-index}` returns 404.
+/// - An invalid index or a disabled action in the requested path returns 404.
 ///
 /// # Panics
 ///
@@ -93,8 +88,8 @@ use tiny_http::{Method, Request, Response, ResponseBox, Server, StatusCode};
 pub fn serve<M>(address: impl ToSocketAddrs, model: &M) -> io::Result<()>
 where
     M: Model,
-    M::Action: Debug + Clone + PartialEq,
-    M::State: Debug + Clone + PartialEq,
+    M::Action: Debug + Clone,
+    M::State: Debug + Clone,
 {
     View::Browse(model, &[]).serve(&bind(address)?)
 }
@@ -105,9 +100,6 @@ where
 /// property. In either case, Explorer shows the verdict for that state.
 /// Otherwise it shows `Unknown`. For example, an invariant that holds in
 /// the selected state might still fail in another reachable state.
-///
-/// Explorer shows states beyond [`Model::within_boundary`] for debugging. Once a
-/// path leaves the boundary, Explorer stops evaluating properties along that path.
 ///
 /// ```no_run
 /// use stateright::{explorer, Property, Specification};
@@ -127,8 +119,8 @@ pub fn serve_with_spec<M: Model>(
     spec: &SpecificationFor<'_, '_, M>,
 ) -> io::Result<()>
 where
-    M::Action: Debug + Clone + PartialEq,
-    M::State: Debug + Clone + PartialEq,
+    M::Action: Debug + Clone,
+    M::State: Debug + Clone,
 {
     View::Browse(model, spec.properties).serve(&bind(address)?)
 }
@@ -141,8 +133,7 @@ where
 /// available after the check finishes.
 ///
 /// The check's verdicts cover the search as a whole. As in [`serve_with_spec`],
-/// the verdicts for the selected state depend on that state alone and
-/// appear only if the path stays within the model boundary.
+/// the verdicts for the selected state depend on that state alone.
 ///
 /// Pass the reporter to `check_with_reporter` to see live results.
 ///
@@ -173,8 +164,8 @@ pub fn serve_with_check<'m, M: Model + 'm>(
     check: impl FnOnce(&mut dyn ProgressReporter<M>) -> Report<'m, M>,
 ) -> io::Result<()>
 where
-    M::Action: Debug + Clone + PartialEq,
-    M::State: Debug + Clone + PartialEq,
+    M::Action: Debug + Clone,
+    M::State: Debug + Clone,
 {
     serve_check(&bind(address)?, check)
 }
@@ -184,8 +175,8 @@ fn serve_check<'m, M: Model + 'm>(
     check: impl FnOnce(&mut dyn ProgressReporter<M>) -> Report<'m, M>,
 ) -> io::Result<()>
 where
-    M::Action: Debug + Clone + PartialEq,
-    M::State: Debug + Clone + PartialEq,
+    M::Action: Debug + Clone,
+    M::State: Debug + Clone,
 {
     let waker = OnceLock::<ProgressWaker>::new();
     thread::scope(|scope| {
@@ -252,8 +243,8 @@ struct Browser<'s> {
 
 impl<M: Model> ProgressReporter<M> for Browser<'_>
 where
-    M::Action: Debug + Clone + PartialEq,
-    M::State: Debug + Clone + PartialEq,
+    M::Action: Debug + Clone,
+    M::State: Debug + Clone,
 {
     fn set_waker(&mut self, waker: ProgressWaker) {
         self.waker.set(waker).expect("Explorer runs a single check");
@@ -294,8 +285,8 @@ enum View<'m, M: Model> {
 
 impl<M: Model> View<'_, M>
 where
-    M::Action: Debug + Clone + PartialEq,
-    M::State: Debug + Clone + PartialEq,
+    M::Action: Debug + Clone,
+    M::State: Debug + Clone,
 {
     fn serve(&self, server: &Server) -> io::Result<()> {
         loop {
@@ -322,7 +313,7 @@ where
                     json!({
                         "name": p.name,
                         "verdict": format!("{:?}", report.verdict(p.name)),
-                        "path": path.map(|path| path.encode(report.model())),
+                        "path": report.encode_discovery(p.name),
                         "loopStart": path.and_then(Path::loop_start),
                     })
                 })
@@ -413,14 +404,7 @@ impl<State: Debug> StateView<State> {
     }
 }
 
-fn local_verdicts<M: Model>(
-    model: &M,
-    state: &M::State,
-    properties: &[Property<'_, M::State>],
-) -> Vec<Value> {
-    if properties.is_empty() || !model.within_boundary(state) {
-        return Vec::new();
-    }
+fn local_verdicts<S>(state: &S, properties: &[Property<'_, S>]) -> Vec<Value> {
     properties
         .iter()
         .map(|p| {
@@ -441,78 +425,51 @@ fn states<M>(
 ) -> Result<Vec<StateView<M::State>>, String>
 where
     M: Model,
-    M::Action: Debug + Clone + PartialEq,
-    M::State: Debug + Clone + PartialEq,
+    M::Action: Debug + Clone,
+    M::State: Debug + Clone,
 {
-    // extract action indices
-    let mut indices_str = path.to_string();
-    if indices_str.ends_with('/') {
-        let relevant_len = indices_str.len() - 1;
-        indices_str.truncate(relevant_len);
-    }
-    let indices: VecDeque<_> = indices_str
-        .split('/')
-        .filter_map(|idx| idx.parse::<usize>().ok())
-        .collect();
+    let indices = path
+        .split_terminator('/')
+        .skip(1)
+        .map(str::parse::<usize>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| format!("Unable to parse action indices {path}"))?;
 
-    // ensure all but the first string (which is empty) were parsed
-    if indices.len() + 1 != indices_str.split('/').count() {
-        return Err(format!("Unable to parse action indices {indices_str}"));
-    }
-
-    // now build up all the subsequent `StateView`s
     let mut results = Vec::new();
     if indices.is_empty() {
         for (init_index, state) in model.init_states().iter().enumerate() {
-            let svg = {
-                let indices: VecDeque<_> = VecDeque::from(vec![init_index]);
-                Path::try_from_indices(model, indices).and_then(|path| model.as_svg(path))
-            };
+            let svg =
+                Path::try_from_indices(model, [init_index]).and_then(|path| model.as_svg(path));
             results.push(StateView {
                 action: None,
                 outcome: None,
-                properties: local_verdicts(model, state, properties),
+                properties: local_verdicts(state, properties),
                 state: Some(state.clone()),
                 svg,
                 action_index: Some(init_index),
             });
         }
-    } else if let Some(path) = Path::try_from_indices(model, indices.clone()) {
-        // A checker stops at the first excluded state. Beyond that point
-        // we still show the path for debugging, but omit property verdicts
-        // even if a later state is back in bounds.
-        let last_state = path.last_state().clone();
-        let properties = if !properties.is_empty()
-            && path
-                .into_vec()
-                .iter()
-                .any(|(s, _)| !model.within_boundary(s))
-        {
-            &[]
-        } else {
-            properties
-        };
+    } else if let Some(path) = Path::try_from_indices(model, indices.iter().copied()) {
+        let last_state = path.last_state();
         let mut actions = Vec::new();
-        model.actions(&last_state, &mut actions);
+        model.actions(last_state, &mut actions);
         for (action_index, action) in actions.into_iter().enumerate() {
-            let outcome = model.format_step(&last_state, action.clone());
-            let state = model.next_state(&last_state, action.clone());
-            if let Some(state) = state {
+            if let Some(state) = model.next_state(last_state, action.clone()) {
+                let outcome = model.format_step(last_state, action.clone());
                 let svg = {
-                    let mut indices = indices.clone();
-                    indices.push_back(action_index);
+                    let indices = indices.iter().copied().chain([action_index]);
                     Path::try_from_indices(model, indices).and_then(|path| model.as_svg(path))
                 };
                 results.push(StateView {
                     action: Some(model.format_action(&action)),
                     outcome,
-                    properties: local_verdicts(model, &state, properties),
+                    properties: local_verdicts(&state, properties),
                     state: Some(state),
                     svg,
                     action_index: Some(action_index),
                 });
             } else {
-                // "Action ignored" case is still returned, as it may be useful for debugging.
+                // Show disabled actions without offering a link to a successor.
                 results.push(StateView {
                     action: Some(model.format_action(&action)),
                     outcome: None,
@@ -525,7 +482,7 @@ where
         }
     } else {
         return Err(format!(
-            "Unable to find state following action indices {indices_str}"
+            "Unable to find state following action indices {path}"
         ));
     }
 
@@ -538,7 +495,7 @@ mod test {
     use crate::actor::{RandomChoices, Timers};
     use crate::test_util::Chain;
     use crate::test_util::binary_clock::*;
-    use crate::{DfsChecker, Specification, StopReason};
+    use crate::{DfsChecker, Specification, StopReason, restrict};
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::sync::{Arc, Mutex};
@@ -594,10 +551,10 @@ mod test {
         assert!(get("/.status").get("check").is_none());
         // At 0 the invariant holds and the goal is absent. Neither tells
         // us what happens in other reachable states.
-        let roots = get("/.states");
-        assert!(roots[0].get("fingerprint").is_none());
+        let initial_states = get("/.states");
+        assert!(initial_states[0].get("fingerprint").is_none());
         assert!(
-            roots[0]["properties"]
+            initial_states[0]["properties"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -617,51 +574,42 @@ mod test {
     }
 
     #[test]
-    fn omits_local_verdicts_after_leaving_the_model_boundary() {
-        struct Detour;
-        impl Model for Detour {
-            type State = u8;
-            type Action = u8;
+    fn discovery_links_preserve_the_selected_initial_state_and_action_indices() {
+        let report = crate::test_util::report_with_duplicate_choices();
+        let selected = report.assert_any_discovery("one");
+        assert_eq!(selected.encode(report.model()), "0/0");
+        assert_eq!(report.encode_discovery("one").as_deref(), Some("1/1"));
+        let status = View::Check(&report).status();
+        assert_eq!(status["check"]["properties"][0]["path"], "1/1");
+    }
 
-            fn init_states(&self) -> Vec<u8> {
-                vec![0]
-            }
+    #[test]
+    fn explorer_replays_the_same_restricted_path_as_the_checker() {
+        let graph = crate::test_util::dgraph::DGraph::default()
+            .with_path(vec![0])
+            .with_path(vec![1, 0])
+            .with_path(vec![1, 2]);
+        let model = restrict(&graph, |s| *s != 0);
+        let properties = [Property::sometimes("two", &|s| *s == 2)];
+        let report = model.check(&Specification::new(&properties));
+        let status = View::Check(&report).status();
+        assert_eq!(status["check"]["properties"][0]["path"], "0/1");
 
-            fn actions(&self, state: &u8, actions: &mut Vec<u8>) {
-                match *state {
-                    0 => actions.extend([1, 2]),
-                    1 => actions.push(2),
-                    _ => {}
-                }
-            }
-
-            fn next_state(&self, _: &u8, action: u8) -> Option<u8> {
-                Some(action)
-            }
-
-            fn within_boundary(&self, state: &u8) -> bool {
-                *state != 1
-            }
-        }
-
-        let properties = [
-            Property::sometimes("two", &|s| *s == 2),
-            Property::always("below two", &|s| *s < 2),
-        ];
-        let report = Detour.check(&Specification::new(&properties));
-        for view in [View::Browse(&Detour, &properties), View::Check(&report)] {
-            let get = |path| {
-                let response = view.respond(&Method::Get, path);
-                serde_json::from_reader::<_, Value>(response.into_reader()).unwrap()
-            };
-            // The checker can reach 2 directly but prunes the detour at 1.
-            let choices = get("/.states/0");
-            assert!(choices[0].get("properties").is_none());
+        for view in [View::Browse(&model, &properties), View::Check(&report)] {
+            let response = view.respond(&Method::Get, "/.states/0");
+            let choices: Value = serde_json::from_reader(response.into_reader()).unwrap();
+            assert!(choices[0].get("state").is_none());
+            assert_eq!(choices[1]["actionIndex"], 1);
+            assert_eq!(choices[1]["state"], "2");
             assert_eq!(choices[1]["properties"][0]["verdict"], "Satisfied");
-            assert_eq!(choices[1]["properties"][1]["verdict"], "Violated");
-            let detour = get("/.states/0/0");
-            assert_eq!(detour[0]["state"], "2");
-            assert!(detour[0].get("properties").is_none());
+            assert_eq!(
+                view.respond(&Method::Get, "/.states/0/0").status_code(),
+                StatusCode(404)
+            );
+            assert_eq!(
+                view.respond(&Method::Get, "/.states/0/1").status_code(),
+                StatusCode(200)
+            );
         }
     }
 
@@ -874,6 +822,8 @@ mod test {
 
     #[test]
     fn err_for_invalid_index() {
+        assert!(states(&BinaryClock, "/1/", &[]).is_ok());
+        assert!(states(&BinaryClock, "/1//0", &[]).is_err());
         assert_eq!(
             states(&BinaryClock, "/one/two/three", &[]).unwrap_err(),
             "Unable to parse action indices /one/two/three"
@@ -890,7 +840,6 @@ mod test {
         use crate::actor::{ActorModelState, Envelope, Id, LossyNetwork, Network};
 
         let model = PingPongCfg {
-            max_nat: 2,
             maintains_history: true,
         }
         .into_model()

@@ -111,10 +111,8 @@ where
         id
     };
     for (i, state) in model.init_states().into_iter().enumerate() {
-        if model.within_boundary(&state) {
-            if let Entry::Vacant(entry) = ids.entry(fingerprint(&state)) {
-                entry.insert(add(&mut nodes, &mut pending, state, None, i, 1));
-            }
+        if let Entry::Vacant(entry) = ids.entry(fingerprint(&state)) {
+            entry.insert(add(&mut nodes, &mut pending, state, None, i, 1));
         }
     }
     while let Some((state, id, depth)) = pending.pop_front() {
@@ -128,15 +126,13 @@ where
         model.actions(&state, &mut actions);
         for (a, action) in actions.drain(..).enumerate() {
             if let Some(t) = model.next_state(&state, action) {
-                if model.within_boundary(&t) {
-                    let next = match ids.entry(fingerprint(&t)) {
-                        Entry::Occupied(entry) => *entry.get(),
-                        Entry::Vacant(entry) => {
-                            *entry.insert(add(&mut nodes, &mut pending, t, Some(id), a, depth + 1))
-                        }
-                    };
-                    nodes[next].previous.push(id);
-                }
+                let next = match ids.entry(fingerprint(&t)) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        *entry.insert(add(&mut nodes, &mut pending, t, Some(id), a, depth + 1))
+                    }
+                };
+                nodes[next].previous.push(id);
             }
         }
     }
@@ -210,7 +206,7 @@ where
         .init_states()
         .into_iter()
         .enumerate()
-        .filter(|(_, s)| model.within_boundary(s) && seen.insert(fingerprint(s)))
+        .filter(|(_, s)| seen.insert(fingerprint(s)))
         .map(|(i, s)| (s, vec![i]))
         .collect();
     while let Some((state, mut path)) = roots.pop_front() {
@@ -223,7 +219,7 @@ where
                 model.actions(&state, &mut actions);
                 for (a, action) in actions.drain(..).enumerate() {
                     if let Some(t) = model.next_state(&state, action) {
-                        if model.within_boundary(&t) && seen.insert(fingerprint(&t)) {
+                        if seen.insert(fingerprint(&t)) {
                             roots.push_back((t, [&path[..], &[a]].concat()));
                         }
                     }
@@ -256,12 +252,10 @@ where
                             .filter(|&c| (fairness[c].0)(&action))
                             .collect();
                         if let Some(t) = model.next_state(&state, action) {
-                            if model.within_boundary(&t) {
-                                ends = false;
-                                enabled.inplace_union(&classes);
-                                if !condition(&t) {
-                                    todo.push((a, t, classes));
-                                }
+                            ends = false;
+                            enabled.inplace_union(&classes);
+                            if !condition(&t) {
+                                todo.push((a, t, classes));
                             }
                         }
                     }

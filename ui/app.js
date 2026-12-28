@@ -60,7 +60,7 @@ function Step({action, outcome, state, actionIndex, prevStep, svg, properties = 
         step.nextSteps(nextSteps);
         return nextSteps;
     };
-    step.isIgnored = 'undefined' === typeof step.state;
+    step.isDisabled = 'undefined' === typeof step.state;
 }
 
 /// Special step that points to the init steps.
@@ -77,6 +77,7 @@ function App() {
 
     app.selectedStep = ko.observable(Step.PRE_INIT);
     app.farthestStep = ko.observable(Step.PRE_INIT);
+    app.pathError = ko.observable('');
     app.isCompact = ko.observable(false);
     app.isCompleteState = ko.observable(false);
     app.isSameStateAsSelected = (step) => step.state == app.selectedStep().state;
@@ -140,16 +141,28 @@ function App() {
         switch (view) {
             case 'steps':
                 let step = Step.PRE_INIT;
+                let error = '';
                 while (true) {
-                    let nextSteps = await step.fetchNextSteps();
-                    let nextActionIndex = components.shift();
-                    if (!nextActionIndex) {
-                        app.selectedStep(step);
-                        app.farthestStep(step);
+                    const choices = await step.fetchNextSteps();
+                    const index = components.shift();
+                    if (!index) break;
+                    const next = choices?.find(choice => choice.actionIndex === Number(index));
+                    if (!next) {
+                        error = step === Step.PRE_INIT
+                            ? 'The requested initial state is unavailable.'
+                            : 'The requested action is unavailable in this state.';
                         break;
                     }
-                    step = nextSteps.find(step => step.actionIndex == parseInt(nextActionIndex));
+                    if (next.isDisabled) {
+                        error = `Cannot continue because ${next.action} is disabled in this state.`;
+                        break;
+                    }
+                    step = next;
                 }
+                app.selectedStep(step);
+                app.farthestStep(step);
+                app.pathError(error);
+                if (error) return;
                 break;
             default:
                 throw new Error(`Invalid view: '${view}'`);

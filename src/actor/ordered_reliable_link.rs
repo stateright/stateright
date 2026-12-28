@@ -271,7 +271,7 @@ mod test {
     use crate::actor::ordered_reliable_link::{ActorWrapper, MsgWrapper};
     use crate::actor::{Actor, Id, Out};
     use crate::actor::{ActorModel, ActorModelAction, LossyNetwork, Network};
-    use crate::{Model, Property, Specification};
+    use crate::{Model, Property, Specification, restrict};
     use std::borrow::Cow;
 
     pub enum TestActor {
@@ -348,19 +348,23 @@ mod test {
             .actor(ActorWrapper::with_default_timeout(TestActor::Receiver))
             .init_network(Network::new_unordered_duplicating([]))
             .lossy_network(LossyNetwork::Yes)
-            .within_boundary(|_, state| state.network.len() < 4)
+    }
+
+    // Allow room for both messages and their acknowledgements.
+    fn within_capacity(state: &<LinkModel as Model>::State) -> bool {
+        state.network.len() <= 4
     }
 
     #[test]
     fn messages_are_not_delivered_twice() {
-        model()
+        restrict(&model(), within_capacity)
             .check(&Specification::new(&properties()))
             .assert_no_discovery("no redelivery");
     }
 
     #[test]
     fn messages_are_delivered_in_order() {
-        model()
+        restrict(&model(), within_capacity)
             .check(&Specification::new(&properties()))
             .assert_no_discovery("ordered");
     }
@@ -368,7 +372,8 @@ mod test {
     #[test]
     fn both_messages_can_be_delivered() {
         let model = model();
-        let report = model.check(&Specification::new(&properties()));
+        let restricted = restrict(&model, within_capacity);
+        let report = restricted.check(&Specification::new(&properties()));
         report.assert_discovery(
             "delivered",
             vec![

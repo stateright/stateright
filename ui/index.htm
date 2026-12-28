@@ -43,6 +43,7 @@
             </section>
 
             <h2>Path of Actions</h2>
+            <p role="status" data-bind="visible: pathError, text: pathError"></p>
             <ol class="path-list" data-bind="foreach: farthestStep().pathSteps()">
                 <li>
                     <a class="font-code" href="#"
@@ -61,11 +62,11 @@
                 <li>
                     <a class="font-code" href="#"
                        data-bind="attr: {
-                                    href: $data.state ? '#/steps' + $data.path : undefined,
-                                    title: $data.isIgnored ? 'Action ignored by model' : undefined,
+                                    href: $data.isDisabled ? undefined : '#/steps' + $data.path,
+                                    title: $data.isDisabled ? 'Action disabled in this state' : undefined,
                                   },
                                   css: {
-                                    'is-ignored': $data.isIgnored,
+                                    'is-disabled': $data.isDisabled,
                                     'is-same-state': $root.isSameStateAsSelected($data),
                                   },
                                   text: $data.action">NEXT</a>

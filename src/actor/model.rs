@@ -37,7 +37,6 @@ where
     pub max_crashes: usize,
     pub record_msg_in: fn(cfg: &C, history: &H, envelope: Envelope<&A::Msg>) -> Option<H>,
     pub record_msg_out: fn(cfg: &C, history: &H, envelope: Envelope<&A::Msg>) -> Option<H>,
-    pub within_boundary: fn(cfg: &C, state: &ActorModelState<A, H>) -> bool,
 }
 
 /// Indicates possible steps that an actor system can take as it evolves.
@@ -104,7 +103,6 @@ where
             max_crashes: 0,
             record_msg_in: |_, _, _| None,
             record_msg_out: |_, _, _| None,
-            within_boundary: |_, _| true,
         }
     }
 
@@ -157,15 +155,6 @@ where
         record_msg_out: fn(cfg: &C, history: &H, Envelope<&A::Msg>) -> Option<H>,
     ) -> Self {
         self.record_msg_out = record_msg_out;
-        self
-    }
-
-    /// Indicates whether a state is within the state space that should be model checked.
-    pub fn within_boundary(
-        mut self,
-        within_boundary: fn(cfg: &C, state: &ActorModelState<A, H>) -> bool,
-    ) -> Self {
-        self.within_boundary = within_boundary;
         self
     }
 
@@ -832,10 +821,6 @@ where
         writeln!(&mut svg, "</svg>").unwrap();
         Some(svg)
     }
-
-    fn within_boundary(&self, state: &Self::State) -> bool {
-        (self.within_boundary)(&self.cfg, state)
-    }
 }
 
 #[cfg(test)]
@@ -843,10 +828,11 @@ mod test {
     use super::*;
     use crate::actor::ActorModelAction::*;
     use crate::actor::actor_test_util::ping_pong::{
-        PingPongCfg, PingPongMsg, PingPongMsg::*, PingPongState, reaches,
+        PingPongCfg, PingPongMsg, PingPongMsg::*, PingPongState, counters_at_most,
+        either_counter_reaches,
     };
     use crate::{
-        BfsChecker, DfsChecker, PathRecorder, Predicate, Property, Specification, StateRecorder,
+        BfsChecker, DfsChecker, PathRecorder, Property, Specification, StateRecorder, restrict,
     };
     use std::collections::{BTreeSet, HashSet};
     use std::sync::Arc;
@@ -877,10 +863,10 @@ mod test {
         let (recorder, accessor) = StateRecorder::new_with_accessor();
         let model = PingPongCfg {
             maintains_history: false,
-            max_nat: 1,
         }
         .into_model()
         .lossy_network(LossyNetwork::Yes);
+        let model = restrict(&model, counters_at_most(1));
         let report = BfsChecker::default()
             .visitor(recorder)
             .check(&model, &Specification::new(&[]));
@@ -1046,47 +1032,43 @@ mod test {
     }
 
     const COUNTERS_WITHIN_ONE: Property<PingPongState> =
-        Property::always("delta within 1", &|state| {
+        Property::always("counters differ by at most one", &|state| {
             let max = state.actor_states.iter().max().unwrap();
             let min = state.actor_states.iter().min().unwrap();
             **max - **min <= 1
         });
 
     #[test]
-    fn maintains_fixed_delta_despite_lossy_duplicating_network() {
+    fn counters_differ_by_at_most_one_despite_loss_and_duplication() {
         let model = PingPongCfg {
-            max_nat: 5,
             maintains_history: false,
         }
         .into_model()
         .lossy_network(LossyNetwork::Yes);
+        let model = restrict(&model, counters_at_most(5));
         let report = model.check(&Specification::new(&[COUNTERS_WITHIN_ONE]));
         assert_eq!(report.unique_state_count(), 4_094);
-        report.assert_no_discovery("delta within 1");
-    }
-
-    fn progress_properties(
-        at_max: Predicate<'_, PingPongState>,
-    ) -> [Property<'_, PingPongState>; 2] {
-        [
-            COUNTERS_WITHIN_ONE,
-            Property::eventually("must reach max", at_max),
-        ]
+        report.assert_no_discovery("counters differ by at most one");
     }
 
     #[test]
     fn may_never_reach_max_on_lossy_network() {
         let model = PingPongCfg {
-            max_nat: 5,
             maintains_history: false,
         }
         .into_model()
         .lossy_network(LossyNetwork::Yes);
-        let at_max = reaches(model.cfg.max_nat);
-        let report = model.check(&Specification::new(&progress_properties(&at_max)));
+        let max = 5;
+        let model = restrict(&model, counters_at_most(max));
+        let at_max = either_counter_reaches(max);
+        let properties = [
+            COUNTERS_WITHIN_ONE,
+            Property::eventually("must reach max", &at_max),
+        ];
+        let report = model.check(&Specification::new(&properties));
         assert_eq!(report.unique_state_count(), 4_094);
 
-        // can lose the first message and get stuck, for example
+        // Dropping the initial ping leaves both actors waiting for a message.
         report.assert_discovery(
             "must reach max",
             vec![Drop(Envelope {
@@ -1100,14 +1082,19 @@ mod test {
     #[test]
     fn eventually_reaches_max_on_perfect_delivery_network() {
         let model = PingPongCfg {
-            max_nat: 5,
             maintains_history: false,
         }
         .into_model()
         .init_network(Network::new_unordered_nonduplicating([]))
         .lossy_network(LossyNetwork::No);
-        let at_max = reaches(model.cfg.max_nat);
-        let report = model.check(&Specification::new(&progress_properties(&at_max)));
+        let max = 5;
+        let model = restrict(&model, counters_at_most(max));
+        let at_max = either_counter_reaches(max);
+        let properties = [
+            COUNTERS_WITHIN_ONE,
+            Property::eventually("must reach max", &at_max),
+        ];
+        let report = model.check(&Specification::new(&properties));
         assert_eq!(report.unique_state_count(), 11);
         report.assert_no_discovery("must reach max");
     }
@@ -1115,13 +1102,13 @@ mod test {
     #[test]
     fn can_reach_max() {
         let model = PingPongCfg {
-            max_nat: 5,
             maintains_history: false,
         }
         .into_model()
         .lossy_network(LossyNetwork::No);
-        let max = model.cfg.max_nat;
-        let at_max = reaches(max);
+        let max = 5;
+        let model = restrict(&model, counters_at_most(max));
+        let at_max = either_counter_reaches(max);
         let properties = [
             COUNTERS_WITHIN_ONE,
             Property::sometimes("can reach max", &at_max),
@@ -1134,34 +1121,32 @@ mod test {
                 .unwrap()
                 .last_state()
                 .actor_states,
-            // BFS keeps the first example it finds, where one actor reaches the max
+            // The second actor receives the initial ping, so its counter reaches max first.
             vec![Arc::new(max - 1), Arc::new(max)]
         );
     }
 
     #[test]
-    fn might_never_reach_beyond_max() {
-        // ^ and in fact will never. This is a subtle distinction: we're exercising a
-        //   falsifiable liveness property here (eventually must exceed max), whereas "will never"
-        //   refers to a verifiable safety property (always will not exceed).
-
+    fn neither_counter_can_exceed_the_limit() {
         let model = PingPongCfg {
-            max_nat: 5,
             maintains_history: false,
         }
         .into_model()
         .init_network(Network::new_unordered_nonduplicating([]))
         .lossy_network(LossyNetwork::No);
-        let max = model.cfg.max_nat;
-        let above_max = reaches(max + 1);
+        let max = 5;
+        let within_limit = counters_at_most(max);
+        let model = restrict(&model, &within_limit);
+        let above_max = either_counter_reaches(max + 1);
         let properties = [
-            COUNTERS_WITHIN_ONE,
+            Property::always("counters stay within limit", &within_limit),
             Property::eventually("must exceed max", &above_max),
         ];
         let report = model.check(&Specification::new(&properties));
         assert_eq!(report.unique_state_count(), 11);
 
-        // this is an example of a liveness property that fails to hold (due to the boundary)
+        report.assert_no_discovery("counters stay within limit");
+        // Delivering the next message would increment a counter past max.
         assert_eq!(
             report
                 .discovery("must exceed max")
@@ -1175,12 +1160,12 @@ mod test {
     #[test]
     fn reliable_delivery_keeps_at_most_one_message_in_flight() {
         let model = PingPongCfg {
-            max_nat: 5,
             maintains_history: true,
         }
         .into_model()
         .init_network(Network::new_unordered_nonduplicating([]))
         .lossy_network(LossyNetwork::No);
+        let model = restrict(&model, counters_at_most(5));
         let properties: [Property<PingPongState>; 2] = [
             Property::sometimes("message received", &|state| state.history.0 > 0),
             Property::always("at most one message in flight", &|state| {
@@ -1329,12 +1314,12 @@ mod test {
             // Return the actions taken for each path based on the specified network
             // characteristics.
             let (recorder, accessor) = PathRecorder::new_with_accessor();
+            let model = ActorModel::new((), ())
+                .actors([A, A])
+                .init_network(init_network)
+                .lossy_network(lossy);
             DfsChecker::default().visitor(recorder).check(
-                &ActorModel::new((), ())
-                    .actors([A, A])
-                    .init_network(init_network)
-                    .lossy_network(lossy)
-                    .within_boundary(|_, s| *s.actor_states[1] < 4),
+                &restrict(&model, |s| *s.actor_states[1] < 4),
                 &Specification::new(&[]),
             );
             accessor().into_iter().map(|p| p.into_actions()).collect()
@@ -1668,7 +1653,7 @@ mod test {
 #[cfg(test)]
 mod choice_test {
     use super::*;
-    use crate::{DfsChecker, Specification, StateRecorder};
+    use crate::{DfsChecker, Specification, StateRecorder, restrict};
     use choice::Choice;
 
     #[derive(Clone)]
@@ -1758,8 +1743,8 @@ mod choice_test {
             .actor(Choice::new(B { c: Id::from(2) }).or())
             .actor(Choice::new(C { a: Id::from(0) }).or().or())
             .init_network(Network::new_unordered_nonduplicating([]))
-            .record_msg_out(|_, out_count, _| Some(out_count + 1))
-            .within_boundary(|_, state| state.history < 8);
+            .record_msg_out(|_, out_count, _| Some(out_count + 1));
+        let sys = restrict(&sys, |state| state.history < 8);
 
         let (recorder, accessor) = StateRecorder::new_with_accessor();
 

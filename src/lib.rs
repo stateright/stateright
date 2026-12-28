@@ -139,6 +139,7 @@ pub mod explorer;
 mod has_discoveries;
 mod job_market;
 pub mod report;
+mod restrict;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
@@ -148,6 +149,7 @@ mod test_util;
 pub mod actor;
 pub use checker::*;
 pub use has_discoveries::HasDiscoveries;
+pub use restrict::{Restricted, restrict};
 pub mod semantics;
 pub mod util;
 
@@ -157,6 +159,21 @@ pub mod util;
 /// [`actor::Actor`] and [`actor::ActorModel`].
 ///
 /// Use [`Model::explore`] to browse paths or [`Model::check`] to verify properties.
+/// Apply [`restrict()`] to the model to check or explore a subset of its state space.
+///
+/// # Replaying paths
+///
+/// Stateright records a [`Path`] as the index of its initial state followed
+/// by the index of each action taken. To replay the path, Stateright asks
+/// the model for the same choices and follows the recorded indices.
+/// For example, `0/2` selects the first initial state and takes the third
+/// candidate action, even if the first two are disabled.
+///
+/// [`Model::init_states`] and [`Model::actions`] must list the same choices
+/// in the same order for the same inputs. If you collect actions from a
+/// `HashMap`, for example, sort them before appending them.
+/// [`Model::next_state`] must return the same result for the same state
+/// and action.
 pub trait Model: Sized {
     /// The type of state upon which this model operates.
     type State;
@@ -164,20 +181,14 @@ pub trait Model: Sized {
     /// The type of action that transitions between states.
     type Action;
 
-    /// Returns the initial possible states.
-    ///
-    /// Note: The order of init states must be deterministic so that the action indices (the 0th
-    /// index is for the init state) based `Path` construction can work properly.
+    /// Return the initial states in a consistent order.
     fn init_states(&self) -> Vec<Self::State>;
 
-    /// Collects the subsequent possible actions based on a previous state.
-    ///
-    /// Note: The order of actions must be deterministic for the same input state so that the action
-    /// indices based `Path` construction can work properly.
+    /// Append the candidate actions for this state in a consistent order.
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>);
 
-    /// Converts a previous state and action to a resulting state. [`None`] indicates that the action
-    /// does not change the state.
+    /// Return the successor state, or `None` if the action is disabled.
+    /// Returning `Some` with an unchanged state represents an enabled self-loop.
     fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State>;
 
     /// Converts an action of this model to a more intuitive representation (e.g. for Explorer).
@@ -203,7 +214,7 @@ pub trait Model: Sized {
         None
     }
 
-    /// Indicates the steps (action-state pairs) that follow a particular state.
+    /// Return each enabled action paired with its successor state.
     fn next_steps(&self, last_state: &Self::State) -> Vec<(Self::Action, Self::State)> {
         // Must generate the actions twice because they are consumed by `next_state`.
         let mut actions1 = Vec::new();
@@ -220,8 +231,8 @@ pub trait Model: Sized {
             .collect()
     }
 
-    /// Indicates the states that follow a particular state. Slightly more efficient than calling
-    /// [`Model::next_steps`] and projecting out the states.
+    /// Return the successor states of all enabled actions. This is slightly
+    /// more efficient than calling [`Model::next_steps`] and discarding the actions.
     fn next_states(&self, last_state: &Self::State) -> Vec<Self::State> {
         let mut actions = Vec::new();
         self.actions(last_state, &mut actions);
@@ -229,11 +240,6 @@ pub trait Model: Sized {
             .into_iter()
             .filter_map(|action| self.next_state(last_state, action))
             .collect()
-    }
-
-    /// Indicates whether a state is within the state space that should be model checked.
-    fn within_boundary(&self, _state: &Self::State) -> bool {
-        true
     }
 
     /// Checks this model using the default breadth-first search.
@@ -265,8 +271,8 @@ pub trait Model: Sized {
     /// ```
     fn explore(&self, address: impl std::net::ToSocketAddrs) -> std::io::Result<()>
     where
-        Self::Action: Debug + Clone + PartialEq,
-        Self::State: Debug + Clone + PartialEq,
+        Self::Action: Debug + Clone,
+        Self::State: Debug + Clone,
     {
         explorer::serve(address, self)
     }
@@ -444,7 +450,7 @@ impl<S> Clone for Property<'_, S> {
 /// A fairness assumption about a class of actions, such as all the steps
 /// a particular process can take.
 ///
-/// An action is enabled if it leads to a state within the model boundary.
+/// An action is enabled if it produces a successor state.
 /// A class is enabled if any of its actions is enabled.
 ///
 /// - [Weak fairness](Self::weak) (TLA+'s `WF`) requires an action in the class

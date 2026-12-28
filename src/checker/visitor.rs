@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
-/// A visitor to apply to every [`Path`] of the checked [`Model`].
+/// Receives the [`Path`] to each state evaluated by the checker.
 ///
 /// Implementations include [`PathRecorder`], [`StateRecorder`], and
 /// `impl<M: Model> `[`Fn`]`(Path<M::State, M::Action>)`.
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 ///     .check(&model, &Specification::new(&[]));
 /// ```
 pub trait CheckerVisitor<M: Model> {
-    /// The method to apply to every [`Path`].
+    /// Called when the checker evaluates the last state in `path`.
     fn visit(&self, model: &M, path: Path<M::State, M::Action>);
 }
 impl<M, F> CheckerVisitor<M> for F
@@ -30,7 +30,7 @@ where
     }
 }
 
-/// A [`CheckerVisitor`] that records paths visited by the model checker.
+/// A [`CheckerVisitor`] that records the distinct [paths](Path) visited by the model checker.
 ///
 /// # Example
 ///
@@ -44,8 +44,8 @@ where
 /// assert_eq!(accessor(), expected_paths);
 /// ```
 #[allow(clippy::type_complexity)]
-pub struct PathRecorder<M: Model>(Arc<Mutex<HashSet<Path<M::State, M::Action>>>>);
-impl<M> CheckerVisitor<M> for PathRecorder<M>
+pub struct PathRecorder<State, Action>(Arc<Mutex<HashSet<Path<State, Action>>>>);
+impl<M> CheckerVisitor<M> for PathRecorder<M::State, M::Action>
 where
     M: Model,
     M::Action: Eq + Hash,
@@ -55,15 +55,14 @@ where
         self.0.lock().unwrap().insert(path);
     }
 }
-impl<M> PathRecorder<M>
+impl<State, Action> PathRecorder<State, Action>
 where
-    M: Model,
-    M::Action: Clone,
-    M::State: Clone,
+    State: Clone,
+    Action: Clone,
 {
+    /// Returns a recorder and a function that clones the paths recorded so far.
     #[allow(clippy::type_complexity)]
-    /// Instantiates a ([`PathRecorder`], accessor) pair.
-    pub fn new_with_accessor() -> (Self, impl Fn() -> HashSet<Path<M::State, M::Action>>) {
+    pub fn new_with_accessor() -> (Self, impl Fn() -> HashSet<Path<State, Action>>) {
         let recorder = Self(Arc::new(Mutex::new(Default::default())));
         let accessor = {
             let r = Arc::clone(&recorder.0);
@@ -73,8 +72,8 @@ where
     }
 }
 
-/// A [`CheckerVisitor`] that records states evaluated by the model checker. Does not record
-/// generated states that are still pending property evaluation.
+/// A [`CheckerVisitor`] that records each state evaluated by the checker,
+/// including repeated visits.
 ///
 /// # Example
 ///
@@ -85,8 +84,8 @@ where
 /// DfsChecker::default().visitor(recorder).check(&model, &Specification::new(&[]));
 /// assert_eq!(accessor(), expected_states);
 /// ```
-pub struct StateRecorder<M: Model>(Arc<Mutex<Vec<M::State>>>);
-impl<M> CheckerVisitor<M> for StateRecorder<M>
+pub struct StateRecorder<State>(Arc<Mutex<Vec<State>>>);
+impl<M> CheckerVisitor<M> for StateRecorder<M::State>
 where
     M: Model,
     M::State: Clone,
@@ -95,13 +94,12 @@ where
         self.0.lock().unwrap().push(path.last_state().clone())
     }
 }
-impl<M> StateRecorder<M>
+impl<State> StateRecorder<State>
 where
-    M: Model,
-    M::State: Clone,
+    State: Clone,
 {
-    /// Instantiates a ([`StateRecorder`], accessor) pair.
-    pub fn new_with_accessor() -> (Self, impl Fn() -> Vec<M::State>) {
+    /// Returns a recorder and a function that clones the states recorded so far.
+    pub fn new_with_accessor() -> (Self, impl Fn() -> Vec<State>) {
         let recorder = Self(Arc::new(Mutex::new(Default::default())));
         let accessor = {
             let r = Arc::clone(&recorder.0);

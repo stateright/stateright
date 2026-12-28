@@ -54,7 +54,6 @@
 
 use crate::{Model, Report};
 use std::fmt::Debug;
-use std::hash::Hash;
 use std::io::Write;
 use std::ops::ControlFlow;
 use std::sync::mpsc::SyncSender;
@@ -143,8 +142,8 @@ impl<W: Write> WriteReporter<W> {
 }
 impl<M: Model, W: Write> ProgressReporter<M> for WriteReporter<W>
 where
-    M::State: Debug + Hash + PartialEq,
-    M::Action: Debug + PartialEq,
+    M::State: Debug,
+    M::Action: Debug,
 {
     fn progress(&mut self, r: &Report<'_, M>) -> ControlFlow<()> {
         let count = r.state_count();
@@ -177,7 +176,12 @@ where
                     r.discovery_classification(p.name),
                     path
                 );
-                let _ = writeln!(self.writer, "Action index path: {}", path.encode(r.model()));
+                let _ = writeln!(
+                    self.writer,
+                    "Replay path: {}",
+                    r.encode_discovery(p.name)
+                        .expect("Every discovery has recorded indices")
+                );
             }
         }
     }
@@ -194,6 +198,18 @@ mod test {
     use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn write_reporter_prints_the_selected_initial_state_and_action_indices() {
+        let report = crate::test_util::report_with_duplicate_choices();
+        let mut output = Vec::new();
+        WriteReporter::new(&mut output).finish(&report);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("Replay path: 1/1")
+        );
+    }
 
     #[test]
     fn reaching_a_limit_does_not_imply_an_incomplete_search() {

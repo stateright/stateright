@@ -172,9 +172,9 @@ macro_rules! impl_checker_options {
             /// contribute to the reported depth but are neither visited nor expanded.
             /// The separate liveness search may still evaluate predicates at the limit.
             ///
-            /// Simulation starts at depth 0 and counts each recorded action,
-            /// including ignored actions. It checks the limit after each transition
-            /// and skips the resulting state if its depth reaches or exceeds the limit.
+            /// Simulation starts at depth 0. Each transition counts as one step,
+            /// even if the state stays the same. Rejected actions do not count.
+            /// The simulator skips the resulting state if its depth reaches the limit.
             pub fn target_max_depth(mut self, depth: usize) -> Self {
                 self.0.target_max_depth = NonZeroUsize::new(depth);
                 self
@@ -520,6 +520,7 @@ pub struct Report<'m, M: Model> {
     unique: usize,
     depth: usize,
     discoveries: HashMap<&'static str, Path<M::State, M::Action>>,
+    discovery_indices: HashMap<&'static str, Box<[usize]>>,
 }
 impl<M: Model> Report<'_, M> {
     fn update(&mut self, run: &impl Run, elapsed: Duration, context: &CheckContext<'_, '_, M>)
@@ -550,9 +551,11 @@ impl<M: Model> Report<'_, M> {
                 .get(property.name)
                 .map(|d| d.value().clone());
             if let Some((indices, loop_start)) = discovery {
-                let path = Path::from_action_indices(self.model, indices.into())
-                    .with_loop_start(loop_start);
+                let path =
+                    Path::from_action_indices(self.model, &indices).with_loop_start(loop_start);
                 self.discoveries.insert(property.name, path);
+                self.discovery_indices
+                    .insert(property.name, indices.into_boxed_slice());
             }
         }
     }
@@ -581,6 +584,7 @@ where
         depth: 0,
         reachability: false,
         discoveries: HashMap::new(),
+        discovery_indices: HashMap::new(),
     };
     let run = worker_group::run(
         &context.shutdown.stop,
@@ -671,6 +675,15 @@ impl<M: Model> Report<'_, M> {
         M::Action: Clone,
     {
         self.discoveries.get(name).cloned()
+    }
+    /// Encode the initial state and action indices the checker chose for
+    /// this discovery. Unlike [`Path::encode`], this preserves the exact
+    /// choices even when the model offers the same action more than once.
+    /// Returns `None` if there is no discovery for this name.
+    pub fn encode_discovery(&self, name: &str) -> Option<String> {
+        self.discovery_indices
+            .get(name)
+            .map(|indices| path::encode_indices(indices.iter().copied()))
     }
     /// Inspect all paths without copying them.
     pub fn discoveries(&self) -> &HashMap<&'static str, Path<M::State, M::Action>> {
@@ -893,8 +906,7 @@ where
             return true;
         }
         if seen.insert(crate::fingerprint(&s)) {
-            let next = model.next_states(&s).into_iter();
-            pending.extend(next.filter(|t| model.within_boundary(t)));
+            pending.extend(model.next_states(&s));
         }
     }
     false
@@ -915,11 +927,7 @@ where
     M::Action: PartialEq,
 {
     let next = |s: &M::State| -> Vec<M::Action> {
-        let steps = model.next_steps(s).into_iter();
-        steps
-            .filter(|(_, t)| model.within_boundary(t))
-            .map(|(a, _)| a)
-            .collect()
+        model.next_steps(s).into_iter().map(|(a, _)| a).collect()
     };
     let (last, rest) = path.split_last().unwrap();
     let ends = next(&last.0).is_empty().then_some(rest.len());
@@ -928,11 +936,9 @@ where
             && fairness.iter().all(|f| {
                 let cycle = &path[j..];
                 let enabled = |s: &M::State| next(s).iter().any(|a| (f.0)(a));
-                // Ignored actions appear in simulation paths but cannot
-                // satisfy weak or strong fairness.
                 cycle
                     .iter()
-                    .any(|(s, a)| a.as_ref().is_some_and(|a| (f.0)(a) && next(s).contains(a)))
+                    .any(|(_, a)| a.as_ref().is_some_and(|a| (f.0)(a)))
                     || if f.1 {
                         !cycle.iter().any(|(s, _)| enabled(s))
                     } else {
@@ -1060,7 +1066,7 @@ mod test_eventually_property_checker {
             assert_eq!(report.verdict("reach 3"), Verdict::Unknown);
             assert!(report.discovery("reach 3").is_none());
         }
-        // The root has depth 1, so state 2 reaches the cutoff before it is visited.
+        // The initial state has depth 1, so state 2 reaches the cutoff before it is visited.
         assert_eq!(bfs_visited(), vec![0, 1]);
         assert_eq!(dfs_visited(), vec![0, 1]);
     }
@@ -1620,19 +1626,31 @@ mod test_reachable_property_checker {
 #[cfg(test)]
 mod test_path {
     use super::*;
+    use crate::restrict;
+    use crate::test_util::detour;
     use crate::test_util::linear_equation_solver::Grid;
-    use std::collections::VecDeque;
+
+    #[test]
+    #[should_panic(expected = "Invalid discovery")]
+    fn assert_discovery_rejects_paths_through_excluded_states() {
+        let graph = detour();
+        let model = restrict(&graph, |s| *s != 1);
+        let report = model.check(&Specification::new(&[Property::sometimes("two", &|s| {
+            *s == 2
+        })]));
+        report.assert_discovery("two", vec![1, 2]);
+    }
 
     #[test]
     fn can_build_path_from_action_indices() {
         let model = Grid;
-        let action_indices = VecDeque::from(vec![
+        let action_indices = vec![
             0, // init state index: (0, 0)
             0, // action index 0: IncreaseX
             0, // action index 0: IncreaseX
             1, // action index 1: IncreaseY
-        ]);
-        let path = Path::from_action_indices(&model, action_indices.clone());
+        ];
+        let path = Path::from_action_indices(&model, &action_indices);
         assert_eq!(path.last_state(), &(2, 1));
         assert_eq!(Some(path), Path::try_from_indices(&model, action_indices));
         assert_eq!(Path::try_from_indices(&model, []), None);
@@ -1675,7 +1693,7 @@ mod test_report {
                 - IncreaseX\n\
                 - IncreaseX\n\
                 - IncreaseY\n\
-                Action index path: 0/0/0/1\n"
+                Replay path: 0/0/0/1\n"
             ),
             "Output did not end as expected (see test). output={output:?}`"
         );
@@ -1697,7 +1715,7 @@ mod test_report {
                 Loop:\n\
                 - 4\n\
                 - 2\n\
-                Action index path: 0/0/0/0\n"
+                Replay path: 0/0/0/0\n"
             ),
             "Output did not end as expected (see test). output={output:?}`"
         );
@@ -1746,7 +1764,7 @@ mod test_report {
                 - IncreaseY\n\
                 - IncreaseY\n\
                 - IncreaseY\n\
-                Action index path: 0/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1\n"
+                Replay path: 0/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1\n"
             ),
             "Output did not end as expected (see test). output={output:?}`"
         );

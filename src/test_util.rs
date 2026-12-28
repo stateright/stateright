@@ -29,6 +29,46 @@ impl Model for Chain<'_> {
     }
 }
 
+/// State 0 can reach state 2 directly or through state 1.
+pub fn detour() -> dgraph::DGraph {
+    dgraph::DGraph::default()
+        .with_path(vec![0, 1, 2])
+        .with_path(vec![0, 2])
+}
+
+/// The simulator chooses the second of two identical initial states and
+/// the second of two identical actions. The recorded indices are `1/1`,
+/// but encoding the path by value yields `0/0`.
+pub fn report_with_duplicate_choices() -> crate::Report<'static, impl Model<State = u8, Action = u8>>
+{
+    use crate::{Chooser, Property, Simulator, Specification};
+
+    #[derive(Clone)]
+    struct ChooseSecond;
+    impl<M: Model> Chooser<M> for ChooseSecond {
+        type State = ();
+        fn new_state(&self, _: u64) {}
+        fn choose_initial_state(&self, _: &mut (), _: &[M::State]) -> usize {
+            1
+        }
+        fn choose_action(&self, _: &mut (), _: &M::State, _: &[M::Action]) -> usize {
+            1
+        }
+    }
+
+    static MODEL: fn(Option<&u8>, &mut Vec<u8>) = |state, choices| match state {
+        None => choices.extend([0, 0]),
+        Some(0) => choices.extend([1, 1]),
+        _ => {}
+    };
+    Simulator::default().check(
+        &MODEL,
+        &Specification::new(&[Property::sometimes("one", &|s| *s == 1)]),
+        0,
+        ChooseSecond,
+    )
+}
+
 /// A machine that cycles between two states.
 pub mod binary_clock {
     use crate::*;

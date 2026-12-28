@@ -42,12 +42,12 @@ a.is-selected-state {
     border-radius: 3px;
     color: var(--bg-med);
 }
-a.is-ignored {
+a.is-disabled {
     color: var(--fg-med);
     text-decoration: none;
 }
-a.is-ignored:after {
-    content: " (ignored)";
+a.is-disabled:after {
+    content: " (disabled)";
     font-weight: bold;
 }
 body {

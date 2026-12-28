@@ -6,7 +6,7 @@ use dashmap::DashMap;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -131,8 +131,21 @@ impl SimulationRun {
                         break;
                     }
 
+                    let initial_states = context.model.init_states();
+                    if initial_states.is_empty() {
+                        // With no initial states, there are no counterexamples
+                        // to `eventually` properties.
+                        let mut temporal = context.temporal.lock();
+                        for p in context.spec.properties {
+                            if p.expectation == Expectation::Eventually {
+                                temporal.insert(p.name, Ok(()));
+                            }
+                        }
+                        return;
+                    }
                     Self::check_trace_from_initial(
                         context,
+                        initial_states,
                         seed,
                         &chooser,
                         &state_count,
@@ -182,6 +195,7 @@ impl SimulationRun {
     #[allow(clippy::type_complexity)]
     fn check_trace_from_initial<M: Model, C: Chooser<M>>(
         context: &CheckContext<'_, '_, M>,
+        initial_states: Vec<M::State>,
         seed: u64,
         chooser: &C,
         state_count: &AtomicUsize,
@@ -203,10 +217,9 @@ impl SimulationRun {
 
         let mut action_path = Vec::new();
         let mut state = {
-            let mut initial_states = model.init_states();
             let index = chooser.choose_initial_state(&mut chooser_state, &initial_states);
             action_path.push(index);
-            initial_states.swap_remove(index)
+            initial_states.into_iter().nth(index).unwrap()
         };
 
         let mut current_max_depth = global_max_depth.load(Ordering::Relaxed);
@@ -230,9 +243,6 @@ impl SimulationRun {
             }
             ebits
         };
-        if !model.within_boundary(&state) {
-            return;
-        }
         'outer: loop {
             if context.shutdown.stopped()
                 || target_state_count
@@ -287,10 +297,7 @@ impl SimulationRun {
             state_count.fetch_add(1, Ordering::Relaxed);
 
             if let Some(visitor) = visitor {
-                visitor.visit(
-                    model,
-                    Path::from_action_indices(model, VecDeque::from(action_path.clone())),
-                );
+                visitor.visit(model, Path::from_action_indices(model, &action_path));
             }
 
             // Done if discoveries found for all properties.
@@ -383,11 +390,8 @@ impl SimulationRun {
                 // take the chosen action
                 match model.next_state(&state, action) {
                     None => {
-                        // this action was ignored, try and choose another
-                        action_path.push(index);
                         log::trace!("No next state");
                     }
-                    Some(next_state) if !model.within_boundary(&next_state) => continue,
                     Some(next_state) => {
                         action_path.push(index);
                         // now clear the actions for the next round
@@ -400,8 +404,7 @@ impl SimulationRun {
         }
         // check the eventually properties, on a run that ends in a cycle only if it is fair
         let path = if let Some(start) = loop_start.filter(|_| !ebits.is_empty()) {
-            let path =
-                Path::from_action_indices(model, VecDeque::from(action_path.clone())).into_vec();
+            let path = Path::from_action_indices(model, &action_path).into_vec();
             if path[start].0 == state {
                 Some(path)
             } else {
@@ -470,7 +473,7 @@ mod test {
     use crate::test_util::linear_equation_solver::*;
     use crate::{
         Fairness, PathRecorder, ProgressReporter, Report, Simulator, Specification, StateRecorder,
-        Status, Verdict,
+        Status, Verdict, restrict,
     };
     use std::{ops::ControlFlow, thread, time::Duration};
 
@@ -499,9 +502,9 @@ mod test {
     }
     use ReplayAction::{Advance, Finish, IgnoreFirst, IgnoreSecond};
 
-    struct Ignores;
+    struct ReplayRun(&'static [ReplayAction]);
 
-    impl Model for Ignores {
+    impl Model for ReplayRun {
         type State = u8;
         type Action = ReplayAction;
         fn init_states(&self) -> Vec<u8> {
@@ -509,7 +512,7 @@ mod test {
         }
         fn actions(&self, state: &u8, actions: &mut Vec<Self::Action>) {
             if *state == 0 {
-                actions.extend([IgnoreFirst, Advance, Finish]);
+                actions.extend_from_slice(self.0);
             }
         }
         fn next_state(&self, state: &u8, action: Self::Action) -> Option<u8> {
@@ -523,24 +526,23 @@ mod test {
 
     #[test]
     fn records_paths_that_replay_after_an_ignored_action() {
-        // The simulator removes IgnoreFirst with swap_remove, moving Finish
-        // to the front. Replay uses the model's full list, where Finish is
-        // still last. The simulator used to record position 0 for both
-        // attempts, so replay tried IgnoreFirst twice.
+        // IgnoreFirst is rejected, so it shouldn't appear in the path.
+        // Removing it with swap_remove moves Finish to the front, but
+        // replay still needs its original index (2).
+        let model = ReplayRun(&[IgnoreFirst, Advance, Finish]);
         let path = Simulator::default()
             .check(
-                &Ignores,
+                &model,
                 &Specification::new(&[Property::always("below 2", &|state| *state < 2)]),
                 0,
                 ChooseFirst,
             )
             .discovery("below 2")
             .unwrap();
-        assert_eq!(
-            Path::try_from_indices(&Ignores, [0, 0, 2]).as_ref(),
-            Some(&path)
-        );
-        assert_eq!(path.into_actions(), vec![IgnoreFirst, Finish]);
+        assert_eq!(Path::try_from_indices(&model, [0, 2]).as_ref(), Some(&path));
+        assert!(Path::try_from_indices(&model, [0, 0, 2]).is_none());
+        assert_eq!(path.encode(&model), "0/2");
+        assert_eq!(path.into_actions(), vec![Finish]);
     }
 
     #[test]
@@ -716,79 +718,124 @@ mod test {
         assert_eq!(path.into_states(), vec![0, 2, 0]);
     }
 
-    // From 0, action 0 loops, 1 finishes, 2 leaves the boundary and 3 is ignored.
-    // Action 4 loops like 0 but belongs to the fair action class.
-    const FAIR: Specification<'static, 'static, u8, u8> = Specification {
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    enum FairAction {
+        Loop,
+        FairLoop,
+        Complete,
+        Leave,
+        Ignore,
+    }
+    use FairAction::{Complete, FairLoop, Ignore, Leave, Loop};
+
+    const FAIR: Specification<'static, 'static, u8, FairAction> = Specification {
         properties: &[Property::eventually("done", &|s| *s == 1)],
-        assuming: &[Fairness::weak(&|a| matches!(*a, 1 | 3 | 4))],
+        assuming: &[Fairness::weak(&|a| {
+            matches!(a, Complete | Ignore | FairLoop)
+        })],
     };
-    struct FairRun(&'static [u8]);
+    struct FairRun(&'static [FairAction]);
 
     impl Model for FairRun {
         type State = u8;
-        type Action = u8;
+        type Action = FairAction;
 
         fn init_states(&self) -> Vec<u8> {
             vec![0]
         }
 
-        fn actions(&self, s: &u8, actions: &mut Vec<u8>) {
+        fn actions(&self, s: &u8, actions: &mut Vec<FairAction>) {
             if *s == 0 {
                 actions.extend_from_slice(self.0);
             }
         }
 
-        fn next_state(&self, _: &u8, a: u8) -> Option<u8> {
-            match a {
-                3 => None,
-                4 => Some(0),
-                _ => Some(a),
+        fn next_state(&self, _: &u8, action: FairAction) -> Option<u8> {
+            match action {
+                Loop | FairLoop => Some(0),
+                Complete => Some(1),
+                Leave => Some(2),
+                Ignore => None,
             }
-        }
-
-        fn within_boundary(&self, s: &u8) -> bool {
-            *s != 2
         }
     }
 
     #[test]
     fn ignored_attempt_does_not_satisfy_fairness() {
-        // The chooser tries 3, then 0. The enabled move to 1 is never taken.
+        // Rejecting Ignore moves Loop ahead of Complete. The chooser keeps
+        // taking Loop even though Complete remains enabled.
         assert_eq!(
             Simulator::default()
                 .target_state_count(10)
-                .check(&FairRun(&[3, 1, 0]), &FAIR, 0, ChooseFirst)
+                .check(&FairRun(&[Ignore, Complete, Loop]), &FAIR, 0, ChooseFirst)
                 .verdict("done"),
             Verdict::Unknown
         );
+    }
 
+    #[test]
+    fn a_fair_self_loop_can_violate_eventually_done() {
         let report = Simulator::default().target_state_count(3).check(
-            &FairRun(&[4, 1]),
+            &FairRun(&[FairLoop, Complete]),
             &FAIR,
             0,
             ChooseFirst,
         );
         assert_eq!(report.verdict("done"), Verdict::Violated);
-        report.assert_discovery("done", vec![4]);
+        report.assert_discovery("done", vec![FairLoop]);
     }
 
     #[test]
-    fn simulation_only_uses_in_bounds_successors() {
+    fn simulation_skips_excluded_successors() {
         let (visitor, visited) = StateRecorder::new_with_accessor();
+        let model = restrict(&FairRun(&[Leave, Complete]), |s| *s != 2);
         let report = Simulator::default()
             .visitor(visitor)
             .target_state_count(2)
-            .check(&FairRun(&[2, 1]), &FAIR, 0, ChooseFirst);
+            .check(&model, &FAIR, 0, ChooseFirst);
         assert_eq!(visited(), vec![0, 1]);
         assert_eq!(report.verdict("done"), Verdict::Unknown);
+    }
 
-        // No in-bounds successor means the initial state itself is terminal.
+    #[test]
+    fn excluding_the_only_successor_makes_the_initial_state_terminal() {
+        let model = restrict(&FairRun(&[Leave]), |s| *s != 2);
         let report =
             Simulator::default()
                 .target_state_count(2)
-                .check(&FairRun(&[2]), &FAIR, 0, ChooseFirst);
+                .check(&model, &FAIR, 0, ChooseFirst);
         assert_eq!(report.verdict("done"), Verdict::Violated);
         report.assert_discovery("done", vec![]);
+    }
+
+    #[test]
+    fn simulation_stops_at_the_initial_state_if_no_action_is_enabled() {
+        let report = Simulator::default().target_state_count(2).check(
+            &FairRun(&[Ignore, Ignore]),
+            &FAIR,
+            0,
+            ChooseFirst,
+        );
+        let path = report.assert_any_discovery("done");
+        assert_eq!(report.encode_discovery("done").as_deref(), Some("0"));
+        assert_eq!(path.loop_start(), None);
+        assert_eq!(report.max_depth(), 0);
+    }
+
+    #[test]
+    fn simulation_records_which_self_loop_was_taken() {
+        // Removing Ignore swaps FairLoop into the first slot. Replay
+        // must use its original index (3), even though Loop also returns to 0.
+        let report = Simulator::default().target_state_count(2).check(
+            &FairRun(&[Ignore, Loop, Complete, FairLoop]),
+            &FAIR,
+            0,
+            ChooseFirst,
+        );
+        let path = report.assert_any_discovery("done");
+        assert_eq!(report.encode_discovery("done").as_deref(), Some("0/3"));
+        assert_eq!(path.loop_start(), Some(0));
+        assert_eq!(path.into_actions(), [FairLoop]);
     }
 
     #[test]
@@ -796,47 +843,34 @@ mod test {
         let path = Simulator::default()
             .symmetry_fn(|s| *s)
             .target_state_count(10)
-            .check(&FairRun(&[0]), &FAIR, 0, ChooseFirst)
+            .check(&FairRun(&[Loop]), &FAIR, 0, ChooseFirst)
             .assert_any_discovery("done");
         assert_eq!(path.loop_start(), Some(0));
         assert_eq!(path.into_states(), vec![0, 0]);
     }
 
     #[test]
-    fn visitor_and_discovery_replay_after_two_ignored_actions() {
-        struct IgnoresTwoActions;
-        impl Model for IgnoresTwoActions {
-            type State = u8;
-            type Action = ReplayAction;
-            fn init_states(&self) -> Vec<u8> {
-                vec![0]
-            }
-            fn actions(&self, _state: &u8, actions: &mut Vec<Self::Action>) {
-                // With ChooseFirst and swap_remove, the simulator tries
-                // IgnoreFirst, IgnoreSecond, then Finish.
-                actions.extend([IgnoreFirst, Advance, Finish, IgnoreSecond]);
-            }
-            fn next_state(&self, _state: &u8, action: Self::Action) -> Option<u8> {
-                match action {
-                    IgnoreFirst | IgnoreSecond => None,
-                    Advance => Some(1),
-                    Finish => Some(2),
-                }
-            }
-        }
-
+    fn ignored_actions_do_not_count_toward_the_depth_limit() {
+        // With ChooseFirst and swap_remove, the simulator tries
+        // IgnoreFirst, IgnoreSecond, then Finish.
+        let model = ReplayRun(&[IgnoreFirst, Advance, Finish, IgnoreSecond]);
         let (visitor, paths) = PathRecorder::new_with_accessor();
-        let report = Simulator::default().visitor(visitor).check(
-            &IgnoresTwoActions,
-            &Specification::new(&[Property::sometimes("done", &|state| *state == 2)]),
-            0,
-            ChooseFirst,
-        );
+        let report = Simulator::default()
+            .visitor(visitor)
+            .target_max_depth(2)
+            .target_state_count(4)
+            .check(
+                &model,
+                &Specification::new(&[Property::sometimes("done", &|state| *state == 2)]),
+                0,
+                ChooseFirst,
+            );
         let path = report.discovery("done").unwrap();
-        assert!(paths().contains(&path));
+        assert_eq!(report.max_depth(), 1);
         assert_eq!(*path.last_state(), 2);
-        assert_eq!(path.encode(&IgnoresTwoActions), "0/0/3/2");
-        assert_eq!(path.into_actions(), [IgnoreFirst, IgnoreSecond, Finish]);
+        assert_eq!(report.encode_discovery("done").as_deref(), Some("0/2"));
+        assert_eq!(paths().get(&path).unwrap().encode(&model), "0/2");
+        assert_eq!(path.into_actions(), [Finish]);
     }
 
     #[test]

@@ -46,11 +46,7 @@ impl BfsRun {
         let visitor = options.visitor.clone();
         let finish_when = Arc::new(options.finish_when.clone());
 
-        let init_states: Vec<_> = model
-            .init_states()
-            .into_iter()
-            .filter(|s| model.within_boundary(s))
-            .collect();
+        let init_states = model.init_states();
         let state_count = Arc::new(AtomicUsize::new(init_states.len()));
         let max_depth = Arc::new(AtomicUsize::new(0));
         let generated = Arc::new({
@@ -226,10 +222,7 @@ impl BfsRun {
             }
 
             if let Some(visitor) = visitor {
-                visitor.visit(
-                    model,
-                    Path::from_action_indices(model, VecDeque::from(action_path.clone())),
-                );
+                visitor.visit(model, Path::from_action_indices(model, &action_path));
             }
 
             // Done if discoveries found for all properties.
@@ -286,10 +279,6 @@ impl BfsRun {
                 let mut next_action_path = action_path.clone();
                 next_action_path.push(action_idx);
                 let next_state = next_state.unwrap();
-                // Skip if outside boundary.
-                if !model.within_boundary(&next_state) {
-                    continue;
-                }
                 state_count.fetch_add(1, Ordering::Relaxed);
 
                 // Skip if already generated.

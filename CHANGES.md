@@ -15,6 +15,10 @@
   Replace `model.checker().spawn_bfs().join()` with `model.check(&spec)`.
   Breadth-first search, depth-first search, and simulation support parallel
   execution and default to one search worker.
+- The new `restrict` function replaces `Model::within_boundary` and
+  `ActorModel::within_boundary`. You can now check or explore different
+  subsets of the same model's state space.
+- `PathRecorder` and `StateRecorder` now work with models that borrow data.
 
 ### Liveness and reachability
 
@@ -45,9 +49,15 @@
 - Checkers retain the first discovery for each property. With one search
   worker, BFS now reports a shortest path for `always` and `sometimes`
   discoveries even when the search continues. ([@ZeroDayTea])
+- Fixed a bug that could cause BFS and DFS to report the wrong initial
+  state or panic during replay when a boundary excluded an earlier initial
+  state ([#96](https://github.com/stateright/stateright/issues/96)).
+  (Reported by [@bkrishnamachari] and [@electronjoe])
 - Simulation paths now replay correctly after ignored actions. Simulations
   also avoid rebuilding paths for fairness checks when no eventuality is
   pending. ([@ZeroDayTea])
+- Simulations now count only completed transitions toward the depth limit
+  and omit ignored actions from recorded paths.
 - Fixed state hashing in the Raft example and preserved collection boundaries
   when hashing `HashableHashSet` and `HashableHashMap` values.
 
@@ -64,6 +74,8 @@
   for manual exploration. Explorer can also evaluate state predicates as
   you browse, show live discoveries during a check, and keep the final
   report available afterward.
+- Explorer now reproduces the checker's exact choices, even when multiple
+  initial states or actions compare equal.
 - Browsing no longer requires states to implement `Hash`. The `/.states`
   endpoint no longer returns fingerprints.
 - Removed `CheckerBuilder::spawn_on_demand`, `Checker::check_fingerprint`,
@@ -79,8 +91,11 @@
 
 ### Contributors
 
-Thanks to [@evanj] and [@ZeroDayTea] for their contributions to this release.
+Thanks to [@bkrishnamachari], [@electronjoe], [@evanj], and [@ZeroDayTea]
+for their contributions to this release.
 
+[@bkrishnamachari]: https://github.com/bkrishnamachari
+[@electronjoe]: https://github.com/electronjoe
 [@evanj]: https://github.com/evanj
 [@ZeroDayTea]: https://github.com/ZeroDayTea
 

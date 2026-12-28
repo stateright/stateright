@@ -57,7 +57,6 @@ pub mod ping_pong {
 
     pub struct PingPongCfg {
         pub maintains_history: bool,
-        pub max_nat: u32,
     }
 
     pub type PingPongHistory = (u32, u32); // (#in, #out)
@@ -85,18 +84,16 @@ pub mod ping_pong {
                         None
                     }
                 })
-                .within_boundary(|cfg, state| {
-                    state
-                        .actor_states
-                        .iter()
-                        .all(|count| **count <= cfg.max_nat)
-                })
         }
     }
 
     pub type PingPongState = ActorModelState<PingPongActor, PingPongHistory>;
 
-    pub fn reaches(target: u32) -> impl Fn(&PingPongState) -> bool {
+    pub fn counters_at_most(max: u32) -> impl Fn(&PingPongState) -> bool {
+        move |state| state.actor_states.iter().all(|count| **count <= max)
+    }
+
+    pub fn either_counter_reaches(target: u32) -> impl Fn(&PingPongState) -> bool {
         move |state| state.actor_states.iter().any(|count| **count == target)
     }
 }
