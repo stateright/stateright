@@ -279,13 +279,9 @@ impl BfsRun {
             // Otherwise enqueue newly generated states (with related metadata).
             model.actions(&state, &mut actions);
             for (action_idx, action) in actions.drain(..).enumerate() {
-                let next_state = model.next_state(&state, action);
-                if next_state.is_none() {
+                let Some(next_state) = model.next_state(&state, action) else {
                     continue;
-                }
-                let mut next_action_path = action_path.clone();
-                next_action_path.push(action_idx);
-                let next_state = next_state.unwrap();
+                };
                 // Skip if outside boundary.
                 if !model.within_boundary(&next_state) {
                     continue;
@@ -302,6 +298,9 @@ impl BfsRun {
                 }
 
                 // Otherwise further checking is applicable.
+                let mut next_action_path = Vec::with_capacity(action_path.len() + 1);
+                next_action_path.extend_from_slice(&action_path);
+                next_action_path.push(action_idx);
                 pending.push_front((
                     next_state,
                     next_fingerprint,
