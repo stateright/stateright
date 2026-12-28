@@ -34,6 +34,7 @@
 
 ### Results and correctness
 
+- Linearizability checking reuses cursors and the witness while trying interleavings.
 - `Report::verdict` distinguishes satisfied, violated, and unknown properties.
   `Report::status` indicates whether a completed search was exhaustive,
   conclusive, or incomplete.

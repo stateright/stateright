@@ -177,107 +177,73 @@ where
         if !self.is_valid_history {
             return None;
         }
-        let history_by_thread = self
-            .history_by_thread
-            .iter()
-            .map(|(t, cs)| (*t, cs.clone().into_iter().enumerate().collect()))
-            .collect();
-        Self::serialize(
-            Vec::new(),
+        let completed = self.history_by_thread.values().map(VecDeque::len).sum();
+        if completed == 0 {
+            return Some(Vec::new());
+        }
+        let mut next_by_thread = self.history_by_thread.keys().map(|id| (*id, 0)).collect();
+        let mut history = Vec::with_capacity(completed);
+        self.serialize(
             &self.init_ref_obj,
-            &history_by_thread,
-            &self.in_flight_by_thread,
+            &mut next_by_thread,
+            completed,
+            &mut history,
         )
+        .then_some(history)
     }
 
-    #[allow(clippy::type_complexity)]
     fn serialize(
-        valid_history: Vec<(RefObj::Op, RefObj::Ret)>, // total order
+        &self,
         ref_obj: &RefObj,
-        remaining_history_by_thread: &BTreeMap<
-            T,
-            VecDeque<(usize, Complete<T, RefObj::Op, RefObj::Ret>)>,
-        >, // partial order
-        in_flight_by_thread: &BTreeMap<T, InFlight<T, RefObj::Op>>,
-    ) -> Option<Vec<(RefObj::Op, RefObj::Ret)>> {
-        // Return collected total order when there is no remaining partial order to interleave.
-        let done = remaining_history_by_thread
-            .iter()
-            .all(|(_id, h)| h.is_empty());
-        if done {
-            return Some(valid_history);
+        next_by_thread: &mut BTreeMap<T, usize>,
+        remaining: usize,
+        history: &mut Vec<(RefObj::Op, RefObj::Ret)>,
+    ) -> bool {
+        if remaining == 0 {
+            return true;
         }
 
-        // Otherwise try remaining interleavings.
-        for (thread_id, remaining_history) in remaining_history_by_thread.iter() {
-            let mut remaining_history_by_thread =
-                std::borrow::Cow::Borrowed(remaining_history_by_thread);
-            let mut in_flight_by_thread = std::borrow::Cow::Borrowed(in_flight_by_thread);
-            let (ref_obj, valid_history) = if remaining_history.is_empty() {
-                // Case 1: No remaining history to interleave. Maybe in-flight.
-                if !in_flight_by_thread.contains_key(thread_id) {
+        for (&thread_id, completed) in &self.history_by_thread {
+            let index = next_by_thread[&thread_id];
+            let (prerequisites, op, observed_ret) =
+                if let Some((cs, op, ret)) = completed.get(index) {
+                    (cs, op, Some(ret))
+                } else if index == completed.len() {
+                    let Some((cs, op)) = self.in_flight_by_thread.get(&thread_id) else {
+                        continue;
+                    };
+                    (cs, op, None)
+                } else {
+                    // The cursor is past this thread's in-flight operation.
                     continue;
-                }
-                let (cs, op) = in_flight_by_thread.to_mut().remove(thread_id).unwrap(); // `contains_key` above
-                let violation = cs.iter().any(|(peer_id, min_peer_time)| {
-                    // Ensure all pre-req operations were completed by peers
-                    if let Some(ops) = remaining_history_by_thread.get(peer_id) {
-                        if let Some((next_peer_time, _)) = ops.iter().next() {
-                            if next_peer_time <= min_peer_time {
-                                return true;
-                            }
-                        }
-                    }
-                    false
-                });
-                if violation {
-                    continue;
-                }
-                let mut ref_obj = ref_obj.clone();
-                let ret = ref_obj.invoke(&op);
-                let mut valid_history = valid_history.clone();
-                valid_history.push((op, ret));
-                (ref_obj, valid_history)
-            } else {
-                // Case 2: Has remaining history to interleave.
-                let (_t, (cs, op, ret)) = remaining_history_by_thread
-                    .to_mut()
-                    .get_mut(thread_id)
-                    .unwrap() // iterator returned this thread ID
-                    .pop_front()
-                    .unwrap(); // `!is_empty()` above
-                let violation = cs.iter().any(|(peer_id, min_peer_time)| {
-                    // Ensure all pre-req operations were completed by peers
-                    if let Some(ops) = remaining_history_by_thread.get(peer_id) {
-                        if let Some((next_peer_time, _)) = ops.iter().next() {
-                            if next_peer_time <= min_peer_time {
-                                return true;
-                            }
-                        }
-                    }
-                    false
-                });
-                if violation {
-                    continue;
-                }
-                let mut ref_obj = ref_obj.clone();
-                if !ref_obj.is_valid_step(&op, &ret) {
-                    continue;
-                }
-                let mut valid_history = valid_history.clone();
-                valid_history.push((op, ret));
-                (ref_obj, valid_history)
-            };
-            if let Some(valid_history) = Self::serialize(
-                valid_history,
-                &ref_obj,
-                &remaining_history_by_thread,
-                &in_flight_by_thread,
-            ) {
-                return Some(valid_history);
+                };
+
+            if prerequisites.iter().any(|(peer, required)| {
+                next_by_thread
+                    .get(peer)
+                    .is_some_and(|next| next <= required)
+            }) {
+                continue;
             }
+
+            let mut ref_obj = ref_obj.clone();
+            let ret = match observed_ret {
+                Some(ret) if ref_obj.is_valid_step(op, ret) => ret.clone(),
+                Some(_) => continue,
+                None => ref_obj.invoke(op),
+            };
+
+            // Advance this thread in place and restore it when the branch fails.
+            next_by_thread.insert(thread_id, index + 1);
+            history.push((op.clone(), ret));
+            let remaining = remaining - usize::from(observed_ret.is_some());
+            if self.serialize(&ref_obj, next_by_thread, remaining, history) {
+                return true;
+            }
+            history.pop();
+            next_by_thread.insert(thread_id, index);
         }
-        None
+        false
     }
 }
 
