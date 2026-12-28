@@ -15,6 +15,7 @@
   Replace `model.checker().spawn_bfs().join()` with `model.check(&spec)`.
   Breadth-first search, depth-first search, and simulation support parallel
   execution and default to one search worker.
+- Breadth-first search allocates action paths only for states it queues.
 
 ### Liveness and reachability
 
