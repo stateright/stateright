@@ -123,6 +123,16 @@ impl<Job> JobBroker<Job> {
     /// Split the jobs to be done into groups, one for each currently waiting thread and send them
     /// on.
     pub fn split_and_push(&mut self, jobs: &mut VecDeque<Job>) {
+        self.split_with(jobs, |_| {});
+    }
+
+    /// Prepare each nonempty batch under the market lock before publishing it.
+    /// The receiving worker pops the back of the batch first.
+    pub fn split_with(
+        &mut self,
+        jobs: &mut VecDeque<Job>,
+        mut prepare: impl FnMut(&mut VecDeque<Job>),
+    ) {
         let mut market = self.market.lock();
         if !market.open {
             // remove any jobs to be done
@@ -142,12 +152,31 @@ impl<Job> JobBroker<Job> {
             market.open_count
         );
         for _ in 1..pieces {
-            let to_share = jobs.split_off(jobs.len() - size);
+            let mut to_share = jobs.split_off(jobs.len() - size);
             if to_share.is_empty() {
                 continue;
             }
+            prepare(&mut to_share);
             market.job_batches.push(to_share);
             self.has_new_jobs.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn split_with_prepares_each_shared_batch_and_leaves_local_jobs_alone() {
+        let mut broker = JobBroker::new(3);
+        // Two workers are waiting, so the broker shares two of the three batches.
+        broker.market.lock().open_count = 1;
+        let mut jobs = VecDeque::from([0, 1, 2, 3, 4, 5]);
+        broker.split_with(&mut jobs, |batch| {
+            *batch.back_mut().unwrap() += 10;
+        });
+        assert_eq!(jobs, [0, 1]);
+        assert_eq!(broker.market.lock().job_batches, [[4, 15], [2, 13]]);
     }
 }

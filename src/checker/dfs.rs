@@ -20,7 +20,14 @@ pub(crate) struct DfsRun {
     generated: Arc<DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>>,
     discoveries: Arc<DashMap<&'static str, Discovery>>,
 }
-type Job<State> = (State, Vec<usize>, NonZeroUsize);
+
+struct Job<State> {
+    state: State,
+    index: usize,
+    depth: NonZeroUsize,
+    // Only the first job a worker pops from a shared batch needs the parent path.
+    parent_path: Option<Box<[usize]>>,
+}
 
 impl DfsRun {
     pub(crate) fn spawn<'s, M>(
@@ -57,7 +64,12 @@ impl DfsRun {
         let pending: VecDeque<_> = init_states
             .into_iter()
             .enumerate()
-            .map(|(i, s)| (s, vec![i], NonZeroUsize::new(1).unwrap()))
+            .map(|(index, state)| Job {
+                state,
+                index,
+                depth: NonZeroUsize::MIN,
+                parent_path: None,
+            })
             .collect();
         let discoveries = Arc::new(DashMap::default());
 
@@ -85,6 +97,7 @@ impl DfsRun {
             workers.spawn(format!("checker-{t}"), move || {
                 log::debug!("{t}: Thread started.");
                 let mut pending = VecDeque::new();
+                let mut action_indices = Vec::new();
                 loop {
                     // Step 1: Do work.
                     if pending.is_empty() {
@@ -113,6 +126,7 @@ impl DfsRun {
                         &state_count,
                         &generated,
                         &mut pending,
+                        &mut action_indices,
                         &discoveries,
                         &visitor,
                         1500,
@@ -151,7 +165,14 @@ impl DfsRun {
 
                     // Step 2: Share work.
                     if pending.len() > 1 && thread_count > 1 {
-                        job_broker.split_and_push(&mut pending);
+                        // We pop from the back. Each contiguous batch starts with
+                        // its deepest job. Every remaining job has a parent on
+                        // that same path, so only the first pop needs a prefix.
+                        job_broker.split_with(&mut pending, |batch| {
+                            let first = batch.back_mut().unwrap();
+                            first.parent_path =
+                                Some(action_indices[..first.depth.get() - 1].into());
+                        });
                     }
                 }
             });
@@ -171,6 +192,7 @@ impl DfsRun {
         state_count: &AtomicUsize,
         generated: &DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>,
         pending: &mut VecDeque<Job<M::State>>,
+        action_indices: &mut Vec<usize>,
         discoveries: &DashMap<&'static str, Discovery>,
         visitor: &Option<Arc<dyn CheckerVisitor<M> + Send + Sync>>,
         mut max_count: usize,
@@ -191,30 +213,43 @@ impl DfsRun {
             }
             max_count -= 1;
 
-            let (state, action_indices, max_depth) = match pending.pop_back() {
-                None => return,
-                Some(pair) => pair,
+            let Some(Job {
+                state,
+                index,
+                depth,
+                parent_path,
+            }) = pending.pop_back()
+            else {
+                return;
             };
 
-            if max_depth.get() > current_max_depth {
+            if let Some(parent_path) = parent_path {
+                *action_indices = parent_path.into_vec();
+            }
+            // Depth includes the root index. Backtrack to the parent,
+            // then append the root or action index that led to this state.
+            action_indices.truncate(depth.get() - 1);
+            debug_assert_eq!(action_indices.len(), depth.get() - 1);
+            action_indices.push(index);
+            if depth.get() > current_max_depth {
                 let _ = global_max_depth.compare_exchange(
                     current_max_depth,
-                    max_depth.get(),
+                    depth.get(),
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 );
-                current_max_depth = max_depth.get();
+                current_max_depth = depth.get();
             }
 
             if let Some(target_max_depth) = target_max_depth {
-                if max_depth >= target_max_depth {
+                if depth >= target_max_depth {
                     context.skip(StopReason::DepthLimit);
-                    log::trace!("Skipping state as past max depth {max_depth}");
+                    log::trace!("Skipping state as past max depth {depth}");
                     continue;
                 }
             }
             if let Some(visitor) = visitor {
-                visitor.visit(model, Path::from_action_indices(model, &action_indices));
+                visitor.visit(model, Path::from_action_indices(model, action_indices));
             }
 
             // Done if discoveries found for all properties.
@@ -290,16 +325,12 @@ impl DfsRun {
                 };
 
                 // Otherwise further checking is applicable.
-                let mut next_action_indices = Vec::with_capacity(1 + action_indices.len());
-                for idx in &action_indices {
-                    next_action_indices.push(*idx);
-                }
-                next_action_indices.push(action_idx);
-                pending.push_back((
-                    next_state,
-                    next_action_indices,
-                    NonZeroUsize::new(max_depth.get() + 1).unwrap(),
-                ));
+                pending.push_back(Job {
+                    state: next_state,
+                    index: action_idx,
+                    depth: depth.checked_add(1).unwrap(),
+                    parent_path: None,
+                });
             }
         }
     }
@@ -332,6 +363,48 @@ mod test {
     use super::*;
     use crate::test_util::linear_equation_solver::*;
     use crate::*;
+
+    #[test]
+    fn dfs_visits_each_state_once_with_one_or_more_workers() {
+        use std::sync::Mutex;
+
+        // The two roots and their binary descendants cover 2..END exactly once.
+        // Skip the first action so the replay index differs from the child number.
+        const END: usize = 1 << 16;
+        struct Tree;
+        impl Model for Tree {
+            type State = usize;
+            type Action = usize;
+
+            fn init_states(&self) -> Vec<usize> {
+                vec![2, 3]
+            }
+            fn actions(&self, s: &usize, actions: &mut Vec<usize>) {
+                if *s < END / 2 {
+                    actions.extend([2, 0, 1]);
+                }
+            }
+            fn next_state(&self, s: &usize, a: &usize) -> Option<usize> {
+                (*a < 2).then_some(2 * s + a)
+            }
+        }
+
+        for workers in [1, 4, 8] {
+            let seen = Arc::new(Mutex::new(vec![false; END]));
+            let visits = Arc::clone(&seen);
+            let report = DfsChecker::default()
+                .threads(workers)
+                .visitor(move |path: Path<usize, usize>| {
+                    let state = *path.last_state();
+                    let mut visits = visits.lock().unwrap();
+                    assert!(!visits[state], "duplicate replay of {state}");
+                    visits[state] = true;
+                })
+                .check(&Tree, &Specification::new(&[]));
+            assert_eq!(report.unique_state_count(), END - 2);
+            assert!(seen.lock().unwrap()[2..].iter().all(|v| *v));
+        }
+    }
 
     #[test]
     fn visits_states_in_dfs_order() {

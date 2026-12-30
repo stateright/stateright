@@ -15,6 +15,8 @@
   Replace `model.checker().spawn_bfs().join()` with `model.check(&spec)`.
   Breadth-first search, depth-first search, and simulation support parallel
   execution and default to one search worker.
+- Depth-first search now stores one path per worker instead of copying
+  the full path for every pending state.
 - The new `restrict` function replaces `Model::within_boundary` and
   `ActorModel::within_boundary`. You can now check or explore different
   subsets of the same model's state space.
