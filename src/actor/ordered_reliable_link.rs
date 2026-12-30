@@ -270,7 +270,7 @@ fn process_output<A: Actor>(
 mod test {
     use crate::actor::ordered_reliable_link::{ActorWrapper, MsgWrapper};
     use crate::actor::{Actor, Id, Out};
-    use crate::actor::{ActorModel, ActorModelAction, LossyNetwork, Network};
+    use crate::actor::{ActorModel, ActorModelAction, Envelope, LossyNetwork, Network};
     use crate::{Model, Property, Specification, restrict};
     use std::borrow::Cow;
 
@@ -377,16 +377,16 @@ mod test {
         report.assert_discovery(
             "delivered",
             vec![
-                ActorModelAction::Deliver {
+                ActorModelAction::Deliver(Envelope {
                     src: Id(0),
                     dst: Id(1),
                     msg: MsgWrapper::Deliver(1, TestMsg(42)),
-                },
-                ActorModelAction::Deliver {
+                }),
+                ActorModelAction::Deliver(Envelope {
                     src: Id(0),
                     dst: Id(1),
                     msg: MsgWrapper::Deliver(2, TestMsg(43)),
-                },
+                }),
             ],
         );
     }

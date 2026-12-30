@@ -67,8 +67,8 @@ impl Model for State {
         }
     }
 
-    fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
-        match action {
+    fn next_state(&self, last_state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+        match *action {
             Action::Lock(n) => {
                 let mut state = last_state.clone();
                 state.s[n].pc = 1;

@@ -258,7 +258,6 @@ impl<M: Model> BfsChecker<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         self.execute(model, spec, None)
     }
@@ -278,7 +277,6 @@ impl<M: Model> BfsChecker<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         self.execute(model, spec, Some(&mut reporter))
     }
@@ -292,7 +290,6 @@ impl<M: Model> BfsChecker<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         let context = CheckContext::new(self.0.timeout, model, spec);
         drive(&context, reporter, |workers, context| {
@@ -322,7 +319,6 @@ impl<M: Model> DfsChecker<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         self.execute(model, spec, None)
     }
@@ -342,7 +338,6 @@ impl<M: Model> DfsChecker<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         self.execute(model, spec, Some(&mut reporter))
     }
@@ -356,7 +351,6 @@ impl<M: Model> DfsChecker<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         let context = CheckContext::new(self.0.timeout, model, spec);
         drive(&context, reporter, |workers, context| {
@@ -396,7 +390,6 @@ impl<M: Model> Simulator<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
         C: Chooser<M>,
     {
         self.execute(model, spec, seed, chooser, None)
@@ -419,7 +412,6 @@ impl<M: Model> Simulator<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
         C: Chooser<M>,
     {
         self.execute(model, spec, seed, chooser, Some(&mut reporter))
@@ -436,7 +428,6 @@ impl<M: Model> Simulator<M> {
     where
         M: Model + Send + Sync,
         M::State: Hash + Send + Sync + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
         C: Chooser<M>,
     {
         for property in spec.properties {
@@ -526,7 +517,6 @@ impl<M: Model> Report<'_, M> {
     fn update(&mut self, run: &impl Run, elapsed: Duration, context: &CheckContext<'_, '_, M>)
     where
         M::State: Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         // A temporal search returns Ok(()) when it rules out a counterexample.
         // Err leaves the verdict unknown. complete() uses the stop reason.
@@ -569,7 +559,6 @@ fn drive<'m, 'env, M: Model, R: Run>(
 where
     'm: 'env,
     M::State: Clone + PartialEq,
-    M::Action: Clone + PartialEq,
 {
     let began = Instant::now();
     let mut report = Report {
@@ -667,14 +656,13 @@ impl<M: Model> Report<'_, M> {
     pub fn duration(&self) -> Duration {
         self.elapsed
     }
-    /// Get one discovery without cloning unrelated paths. Use [`Self::verdict`]
-    /// to distinguish established absence from an unresolved property.
-    pub fn discovery(&self, name: &str) -> Option<Path<M::State, M::Action>>
-    where
-        M::State: Clone,
-        M::Action: Clone,
-    {
-        self.discoveries.get(name).cloned()
+    /// Borrow the path found for this property. If there is no path,
+    /// [`Self::verdict`] tells you whether the search ruled out a discovery
+    /// or the property is still unresolved.
+    ///
+    /// Use [`Path::states`] and [`Path::actions`] to inspect the path.
+    pub fn discovery(&self, name: &str) -> Option<&Path<M::State, M::Action>> {
+        self.discoveries.get(name)
     }
     /// Encode the initial state and action indices the checker chose for
     /// this discovery. Unlike [`Path::encode`], this preserves the exact
@@ -786,16 +774,10 @@ impl<M: Model> Report<'_, M> {
         }
     }
 
-    /// Panics if a particular discovery is not found.
-    pub fn assert_any_discovery(&self, name: &'static str) -> Path<M::State, M::Action>
-    where
-        M::State: Clone + PartialEq,
-        M::Action: Clone + PartialEq,
-    {
-        if let Some(found) = self.discovery(name) {
-            return found;
-        }
-        panic!("Discovery for \"{name}\" not found.");
+    /// Borrow the path found for this property. Panics if no discovery was recorded.
+    pub fn assert_any_discovery(&self, name: &str) -> &Path<M::State, M::Action> {
+        self.discovery(name)
+            .unwrap_or_else(|| panic!("Discovery for {name:?} not found."))
     }
 
     /// Asserts that the search ruled out a discovery for this property.
@@ -829,7 +811,7 @@ impl<M: Model> Report<'_, M> {
     pub fn assert_discovery(&self, name: &'static str, actions: Vec<M::Action>)
     where
         M::State: Debug + Hash + PartialEq + Clone,
-        M::Action: Debug + PartialEq + Clone,
+        M::Action: Debug + PartialEq,
     {
         let mut additional_info: Vec<&'static str> = Vec::new();
 
@@ -876,7 +858,7 @@ impl<M: Model> Report<'_, M> {
             "Invalid discovery for \"{}\"{}, but a valid one was found. found={:?}",
             name,
             additional_info,
-            found.into_actions()
+            found.actions().collect::<Vec<_>>()
         );
     }
 }
@@ -924,7 +906,6 @@ fn falsifies<M: Model>(
 ) -> bool
 where
     M::State: PartialEq,
-    M::Action: PartialEq,
 {
     let next = |s: &M::State| -> Vec<M::Action> {
         model.next_steps(s).into_iter().map(|(a, _)| a).collect()
@@ -996,8 +977,9 @@ mod test_check {
                     "target", &at_target,
                 )]))
                 .discovery("target")
+                .map(|path| path.states().copied().collect::<Vec<_>>())
         };
-        assert_eq!(reaches(2).unwrap().into_states(), vec![0, 1, 2]);
+        assert_eq!(reaches(2).unwrap(), vec![0, 1, 2]);
         assert!(reaches(4).is_none());
     }
 
@@ -1089,24 +1071,19 @@ mod test_eventually_property_checker {
     #[test]
     fn can_discover_leads_to_counterexample() {
         // 1 is odd, but no state after 2 is.
-        let path = DGraph::default()
-            .with_path(vec![1, 2, 4, 2])
-            .check(&TWO_LEADS_TO_ODD_SPEC)
-            .discovery("odd")
-            .unwrap();
-        assert_eq!(
-            (path.loop_start(), path.into_states()),
-            (Some(1), vec![1, 2, 4, 2])
-        );
+        let graph = DGraph::default().with_path(vec![1, 2, 4, 2]);
+        let report = graph.check(&TWO_LEADS_TO_ODD_SPEC);
+        let path = report.assert_any_discovery("odd");
+        assert_eq!(path.loop_start(), Some(1));
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), [1, 2, 4, 2]);
         // 4 starts the path before 5 and starts the cycle after 2.
-        let path = DGraph::default()
-            .with_path(vec![4, 5, 2, 4, 6, 4])
-            .check(&TWO_LEADS_TO_ODD_SPEC)
-            .discovery("odd")
-            .unwrap();
+        let graph = DGraph::default().with_path(vec![4, 5, 2, 4, 6, 4]);
+        let report = graph.check(&TWO_LEADS_TO_ODD_SPEC);
+        let path = report.assert_any_discovery("odd");
+        assert_eq!(path.loop_start(), Some(3));
         assert_eq!(
-            (path.loop_start(), path.into_states()),
-            (Some(3), vec![4, 5, 2, 4, 6, 4])
+            path.states().copied().collect::<Vec<_>>(),
+            [4, 5, 2, 4, 6, 4]
         );
     }
 
@@ -1145,9 +1122,10 @@ mod test_eventually_property_checker {
                 .with_path(vec![0, 1])
                 .with_path(vec![0, 2])
                 .check(&EVENTUALLY_ODD_SPEC)
-                .discovery("odd")
-                .unwrap()
-                .into_states(),
+                .assert_any_discovery("odd")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![0, 2]
         );
         assert_eq!(
@@ -1155,9 +1133,10 @@ mod test_eventually_property_checker {
                 .with_path(vec![0, 1])
                 .with_path(vec![2, 4])
                 .check(&EVENTUALLY_ODD_SPEC)
-                .discovery("odd")
-                .unwrap()
-                .into_states(),
+                .assert_any_discovery("odd")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![2, 4]
         );
         assert_eq!(
@@ -1165,9 +1144,10 @@ mod test_eventually_property_checker {
                 .with_path(vec![0, 1, 4, 6])
                 .with_path(vec![2, 4, 8])
                 .check(&EVENTUALLY_ODD_SPEC)
-                .discovery("odd")
-                .unwrap()
-                .into_states(),
+                .assert_any_discovery("odd")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![2, 4, 6]
         );
     }
@@ -1180,7 +1160,7 @@ mod test_eventually_property_checker {
         for path in [bfs.discovery("odd"), dfs.discovery("odd")] {
             let path = path.unwrap();
             assert_eq!(path.loop_start(), Some(1));
-            assert_eq!(path.into_states(), vec![0, 2, 4, 2]);
+            assert_eq!(path.states().copied().collect::<Vec<_>>(), vec![0, 2, 4, 2]);
         }
         bfs.assert_discovery("odd", vec![2, 4, 2]);
         // Revisiting 4 on a path where no state is odd, after first visiting it from 1.
@@ -1189,9 +1169,10 @@ mod test_eventually_property_checker {
                 .with_path(vec![0, 2, 4])
                 .with_path(vec![1, 4, 6])
                 .check(&EVENTUALLY_ODD_SPEC)
-                .discovery("odd")
-                .unwrap()
-                .into_states(),
+                .assert_any_discovery("odd")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![0, 2, 4, 6]
         );
     }
@@ -1210,11 +1191,10 @@ mod test_eventually_property_checker {
         let graph = DGraph::default()
             .with_path(vec![0, 2, 0, 1])
             .with_path(vec![2, 1]);
-        let path = graph.check(&EVENTUALLY_ODD_SPEC).discovery("odd").unwrap();
-        assert_eq!(
-            (path.loop_start(), path.into_states()),
-            (Some(0), vec![0, 2, 0])
-        );
+        let report = graph.check(&EVENTUALLY_ODD_SPEC);
+        let path = report.assert_any_discovery("odd");
+        assert_eq!(path.loop_start(), Some(0));
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), [0, 2, 0]);
         // A fair move to 1 is never taken although it stays enabled.
         graph
             .check(&Specification {
@@ -1223,28 +1203,23 @@ mod test_eventually_property_checker {
             })
             .assert_properties();
         // A fair move to an even state is taken.
-        let path = graph
-            .check(&Specification {
-                properties: &[EVENTUALLY_ODD],
-                assuming: &[Fairness::weak(&|a| a % 2 == 0)],
-            })
-            .discovery("odd")
-            .unwrap();
-        assert_eq!(path.into_states(), vec![0, 2, 0]);
+        let report = graph.check(&Specification {
+            properties: &[EVENTUALLY_ODD],
+            assuming: &[Fairness::weak(&|a| a % 2 == 0)],
+        });
+        let path = report.assert_any_discovery("odd");
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), vec![0, 2, 0]);
         // Passing 4 disables the fair move to 1.
-        let path = DGraph::default()
+        let graph = DGraph::default()
             .with_path(vec![0, 2, 4, 0, 1])
-            .with_path(vec![2, 1])
-            .check(&Specification {
-                properties: &[EVENTUALLY_ODD],
-                assuming: &[Fairness::weak(&|a| *a == 1)],
-            })
-            .discovery("odd")
-            .unwrap();
-        assert_eq!(
-            (path.loop_start(), path.into_states()),
-            (Some(0), vec![0, 2, 4, 0])
-        );
+            .with_path(vec![2, 1]);
+        let report = graph.check(&Specification {
+            properties: &[EVENTUALLY_ODD],
+            assuming: &[Fairness::weak(&|a| *a == 1)],
+        });
+        let path = report.assert_any_discovery("odd");
+        assert_eq!(path.loop_start(), Some(0));
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), [0, 2, 4, 0]);
     }
 
     #[test]
@@ -1255,17 +1230,13 @@ mod test_eventually_property_checker {
         let graph = DGraph::default()
             .with_path(vec![0, 1, 0])
             .with_path(vec![1, 3]);
-        let path = graph
-            .check(&Specification {
-                properties: &properties,
-                assuming: &[Fairness::weak(&|a| *a == 3)],
-            })
-            .discovery("three")
-            .unwrap();
-        assert_eq!(
-            (path.loop_start(), path.into_states()),
-            (Some(0), vec![0, 1, 0])
-        );
+        let report = graph.check(&Specification {
+            properties: &properties,
+            assuming: &[Fairness::weak(&|a| *a == 3)],
+        });
+        let path = report.assert_any_discovery("three");
+        assert_eq!(path.loop_start(), Some(0));
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), [0, 1, 0]);
         graph
             .check(&Specification {
                 properties: &properties,
@@ -1277,17 +1248,16 @@ mod test_eventually_property_checker {
     #[test]
     fn finds_a_fair_subcycle_under_strong_fairness() {
         // A cycle through 2, which can move to 5, is unfair, but 0 and 4 still cycle without it.
-        let path = DGraph::default()
+        let graph = DGraph::default()
             .with_path(vec![0, 2, 0, 4, 0])
-            .with_path(vec![2, 5])
-            .check(&Specification {
-                properties: &[Property::eventually("five", &|s| *s == 5)],
-                assuming: &[Fairness::strong(&|a| *a == 5)],
-            })
-            .discovery("five")
-            .unwrap();
-        let (start, states) = (path.loop_start().unwrap(), path.into_states());
-        assert!(!states[start..].contains(&2), "{states:?}");
+            .with_path(vec![2, 5]);
+        let report = graph.check(&Specification {
+            properties: &[Property::eventually("five", &|s| *s == 5)],
+            assuming: &[Fairness::strong(&|a| *a == 5)],
+        });
+        let path = report.assert_any_discovery("five");
+        let start = path.loop_start().unwrap();
+        assert!(path.states().skip(start).all(|s| *s != 2), "{path:?}");
     }
 
     #[test]
@@ -1473,9 +1443,9 @@ mod test_eventually_property_checker {
             );
             if let Some(path) = discovery {
                 if let Some(i) = path.loop_start() {
-                    assert_eq!(path.clone().into_states()[i], *path.last_state());
+                    assert_eq!(path.states().nth(i), Some(path.last_state()));
                 }
-                report.assert_discovery("odd", path.into_actions());
+                report.assert_discovery("odd", path.actions().copied().collect());
             }
         }
     }
@@ -1490,9 +1460,10 @@ mod test_eventually_property_checker {
                     EVENTUALLY_ODD,
                     Property::always("ge_10", &|s| *s >= 10)
                 ]))
-                .discovery("odd")
-                .unwrap()
-                .into_states(),
+                .assert_any_discovery("odd")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![12, 14]
         )
     }
@@ -1514,12 +1485,18 @@ mod test_first_discovery {
         let graph = DGraph::default().with_path(vec![0, 1, 2, 3, 4]);
         let bfs = BfsChecker::default().check(&graph, &spec);
         assert_eq!(
-            bfs.discovery("below 2").unwrap().into_states(),
+            bfs.assert_any_discovery("below 2")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
         let dfs = DfsChecker::default().check(&graph, &spec);
         assert_eq!(
-            dfs.discovery("below 2").unwrap().into_states(),
+            dfs.assert_any_discovery("below 2")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
     }
@@ -1562,11 +1539,25 @@ mod test_reachable_property_checker {
             .with_path(vec![0, 1, 0])
             .with_path(vec![0, 2]);
         let report = graph.check(&ZERO_REACHABLE);
-        assert_eq!(report.discovery("zero").unwrap().into_states(), vec![0, 2]);
+        assert_eq!(
+            report
+                .assert_any_discovery("zero")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
         report.assert_discovery("zero", vec![2]);
         let graph = DGraph::default().with_path(vec![0, 1, 2, 1]);
         let report = graph.check(&ZERO_REACHABLE);
-        assert_eq!(report.discovery("zero").unwrap().into_states(), vec![0, 1]);
+        assert_eq!(
+            report
+                .assert_any_discovery("zero")
+                .states()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
     }
 
     #[test]
@@ -1617,7 +1608,7 @@ mod test_reachable_property_checker {
                 "inits={inits:?} edges={edges:?}"
             );
             if let Some(path) = discovery {
-                report.assert_discovery("zero", path.into_actions());
+                report.assert_discovery("zero", path.actions().copied().collect());
             }
         }
     }

@@ -98,7 +98,6 @@ impl SimulationRun {
     where
         M: Model + Send + Sync + 's,
         M::State: Hash + Send + Clone + PartialEq + 's,
-        M::Action: Clone + PartialEq,
     {
         let symmetry = options.symmetry;
         let target_state_count = options.target_state_count;
@@ -207,7 +206,6 @@ impl SimulationRun {
         symmetry: Option<fn(&M::State) -> M::State>,
     ) where
         M::State: Hash + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         let model = context.model;
         let properties = context.spec.properties;
@@ -225,6 +223,7 @@ impl SimulationRun {
         let mut current_max_depth = global_max_depth.load(Ordering::Relaxed);
         // The set of actions.
         let mut actions = Vec::new();
+        let mut indices = Vec::new();
         // The fingerprints we've seen in this run, for preventing cycles, with where each was seen.
         let mut generated = HashMap::new();
         // Where the run's cycle starts, if it ends in one.
@@ -370,7 +369,8 @@ impl SimulationRun {
 
             // generate the possible next actions
             model.actions(&state, &mut actions);
-            let mut indices: Vec<usize> = (0..actions.len()).collect();
+            indices.clear();
+            indices.extend(0..actions.len());
 
             // generate the next state, repeatedly choosing an action until we get one or there are
             // no actions left to choose.
@@ -388,7 +388,7 @@ impl SimulationRun {
                 let index = indices.swap_remove(index);
 
                 // take the chosen action
-                match model.next_state(&state, action) {
+                match model.next_state(&state, &action) {
                     None => {
                         log::trace!("No next state");
                     }
@@ -515,7 +515,7 @@ mod test {
                 actions.extend_from_slice(self.0);
             }
         }
-        fn next_state(&self, state: &u8, action: Self::Action) -> Option<u8> {
+        fn next_state(&self, state: &u8, action: &Self::Action) -> Option<u8> {
             match action {
                 IgnoreFirst | IgnoreSecond => None,
                 Advance => Some(state + 1),
@@ -530,35 +530,31 @@ mod test {
         // Removing it with swap_remove moves Finish to the front, but
         // replay still needs its original index (2).
         let model = ReplayRun(&[IgnoreFirst, Advance, Finish]);
-        let path = Simulator::default()
-            .check(
-                &model,
-                &Specification::new(&[Property::always("below 2", &|state| *state < 2)]),
-                0,
-                ChooseFirst,
-            )
-            .discovery("below 2")
-            .unwrap();
-        assert_eq!(Path::try_from_indices(&model, [0, 2]).as_ref(), Some(&path));
+        let report = Simulator::default().check(
+            &model,
+            &Specification::new(&[Property::always("below 2", &|state| *state < 2)]),
+            0,
+            ChooseFirst,
+        );
+        let path = report.assert_any_discovery("below 2");
+        assert_eq!(Path::try_from_indices(&model, [0, 2]).as_ref(), Some(path));
         assert!(Path::try_from_indices(&model, [0, 0, 2]).is_none());
         assert_eq!(path.encode(&model), "0/2");
-        assert_eq!(path.into_actions(), vec![Finish]);
+        assert_eq!(path.actions().copied().collect::<Vec<_>>(), vec![Finish]);
     }
 
     #[test]
     fn can_discover_a_loop_that_never_satisfies_an_eventually_property() {
         let graph = DGraph::default().with_path(vec![0, 2, 4, 2]);
-        let path = Simulator::default()
-            .check(
-                &graph,
-                &Specification::new(&[Property::eventually("odd", &|s| s % 2 == 1)]),
-                0,
-                UniformChooser,
-            )
-            .discovery("odd")
-            .unwrap();
+        let report = Simulator::default().check(
+            &graph,
+            &Specification::new(&[Property::eventually("odd", &|s| s % 2 == 1)]),
+            0,
+            UniformChooser,
+        );
+        let path = report.assert_any_discovery("odd");
         assert_eq!(path.loop_start(), Some(1));
-        assert_eq!(path.into_states(), vec![0, 2, 4, 2]);
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), vec![0, 2, 4, 2]);
     }
 
     #[test]
@@ -606,7 +602,7 @@ mod test {
             assert_eq!(report.verdict("answer"), Verdict::Violated);
             let path = report.assert_any_discovery("answer");
             assert_eq!(path.loop_start(), Some(1));
-            assert_eq!(path.into_states(), vec![1, 2, 4, 2]);
+            assert_eq!(path.states().copied().collect::<Vec<_>>(), vec![1, 2, 4, 2]);
         }
     }
 
@@ -645,7 +641,7 @@ mod test {
         assert_eq!(report.verdict("answer"), Verdict::Violated);
         let path = report.assert_any_discovery("answer");
         assert_eq!(path.loop_start(), None);
-        assert_eq!(path.into_states(), vec![1, 0, 2, 3]);
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), vec![1, 0, 2, 3]);
     }
 
     #[test]
@@ -683,7 +679,7 @@ mod test {
             let report = simulator.check(&graph, &Specification::new(&properties), 0, ChooseFirst);
             assert_eq!(report.verdict("done"), Verdict::Violated);
             let path = report.assert_any_discovery("done");
-            assert_eq!(path.into_states(), vec![0, 2, 0]);
+            assert_eq!(path.states().copied().collect::<Vec<_>>(), vec![0, 2, 0]);
 
             let spec = Specification {
                 properties: &properties,
@@ -715,7 +711,7 @@ mod test {
         assert_eq!(report.verdict("odd"), Verdict::Violated);
         let path = report.assert_any_discovery("odd");
         assert_eq!(path.loop_start(), Some(0));
-        assert_eq!(path.into_states(), vec![0, 2, 0]);
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), vec![0, 2, 0]);
     }
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -750,7 +746,7 @@ mod test {
             }
         }
 
-        fn next_state(&self, _: &u8, action: FairAction) -> Option<u8> {
+        fn next_state(&self, _: &u8, action: &FairAction) -> Option<u8> {
             match action {
                 Loop | FairLoop => Some(0),
                 Complete => Some(1),
@@ -835,18 +831,18 @@ mod test {
         let path = report.assert_any_discovery("done");
         assert_eq!(report.encode_discovery("done").as_deref(), Some("0/3"));
         assert_eq!(path.loop_start(), Some(0));
-        assert_eq!(path.into_actions(), [FairLoop]);
+        assert_eq!(path.actions().copied().collect::<Vec<_>>(), [FairLoop]);
     }
 
     #[test]
     fn symmetry_preserves_a_concrete_fair_loop() {
-        let path = Simulator::default()
+        let report = Simulator::default()
             .symmetry_fn(|s| *s)
             .target_state_count(10)
-            .check(&FairRun(&[Loop]), &FAIR, 0, ChooseFirst)
-            .assert_any_discovery("done");
+            .check(&FairRun(&[Loop]), &FAIR, 0, ChooseFirst);
+        let path = report.assert_any_discovery("done");
         assert_eq!(path.loop_start(), Some(0));
-        assert_eq!(path.into_states(), vec![0, 0]);
+        assert_eq!(path.states().copied().collect::<Vec<_>>(), vec![0, 0]);
     }
 
     #[test]
@@ -869,8 +865,8 @@ mod test {
         assert_eq!(report.max_depth(), 1);
         assert_eq!(*path.last_state(), 2);
         assert_eq!(report.encode_discovery("done").as_deref(), Some("0/2"));
-        assert_eq!(paths().get(&path).unwrap().encode(&model), "0/2");
-        assert_eq!(path.into_actions(), [Finish]);
+        assert_eq!(paths().get(path).unwrap().encode(&model), "0/2");
+        assert_eq!(path.actions().copied().collect::<Vec<_>>(), [Finish]);
     }
 
     #[test]

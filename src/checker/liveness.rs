@@ -125,7 +125,7 @@ where
         }
         model.actions(&state, &mut actions);
         for (a, action) in actions.drain(..).enumerate() {
-            if let Some(t) = model.next_state(&state, action) {
+            if let Some(t) = model.next_state(&state, &action) {
                 let next = match ids.entry(fingerprint(&t)) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
@@ -218,7 +218,7 @@ where
             if !cutoff(path.len()) {
                 model.actions(&state, &mut actions);
                 for (a, action) in actions.drain(..).enumerate() {
-                    if let Some(t) = model.next_state(&state, action) {
+                    if let Some(t) = model.next_state(&state, &action) {
                         if seen.insert(fingerprint(&t)) {
                             roots.push_back((t, [&path[..], &[a]].concat()));
                         }
@@ -251,7 +251,7 @@ where
                         let classes: IdSet = (0..fairness.len())
                             .filter(|&c| (fairness[c].0)(&action))
                             .collect();
-                        if let Some(t) = model.next_state(&state, action) {
+                        if let Some(t) = model.next_state(&state, &action) {
                             ends = false;
                             enabled.inplace_union(&classes);
                             if !condition(&t) {

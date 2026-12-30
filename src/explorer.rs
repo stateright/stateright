@@ -61,9 +61,9 @@ use tiny_http::{Method, Request, Response, ResponseBox, Server, StatusCode};
 ///                 None
 ///             });
 ///     }
-///     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+///     fn next_state(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
 ///         let mut state = state.clone();
-///         state.push((state.len(), action));
+///         state.push((state.len(), action.clone()));
 ///         Some(state)
 ///     }
 /// }
@@ -88,7 +88,7 @@ use tiny_http::{Method, Request, Response, ResponseBox, Server, StatusCode};
 pub fn serve<M>(address: impl ToSocketAddrs, model: &M) -> io::Result<()>
 where
     M: Model,
-    M::Action: Debug + Clone,
+    M::Action: Debug,
     M::State: Debug + Clone,
 {
     View::Browse(model, &[]).serve(&bind(address)?)
@@ -119,7 +119,7 @@ pub fn serve_with_spec<M: Model>(
     spec: &SpecificationFor<'_, '_, M>,
 ) -> io::Result<()>
 where
-    M::Action: Debug + Clone,
+    M::Action: Debug,
     M::State: Debug + Clone,
 {
     View::Browse(model, spec.properties).serve(&bind(address)?)
@@ -164,7 +164,7 @@ pub fn serve_with_check<'m, M: Model + 'm>(
     check: impl FnOnce(&mut dyn ProgressReporter<M>) -> Report<'m, M>,
 ) -> io::Result<()>
 where
-    M::Action: Debug + Clone,
+    M::Action: Debug,
     M::State: Debug + Clone,
 {
     serve_check(&bind(address)?, check)
@@ -175,7 +175,7 @@ fn serve_check<'m, M: Model + 'm>(
     check: impl FnOnce(&mut dyn ProgressReporter<M>) -> Report<'m, M>,
 ) -> io::Result<()>
 where
-    M::Action: Debug + Clone,
+    M::Action: Debug,
     M::State: Debug + Clone,
 {
     let waker = OnceLock::<ProgressWaker>::new();
@@ -243,7 +243,7 @@ struct Browser<'s> {
 
 impl<M: Model> ProgressReporter<M> for Browser<'_>
 where
-    M::Action: Debug + Clone,
+    M::Action: Debug,
     M::State: Debug + Clone,
 {
     fn set_waker(&mut self, waker: ProgressWaker) {
@@ -285,7 +285,7 @@ enum View<'m, M: Model> {
 
 impl<M: Model> View<'_, M>
 where
-    M::Action: Debug + Clone,
+    M::Action: Debug,
     M::State: Debug + Clone,
 {
     fn serve(&self, server: &Server) -> io::Result<()> {
@@ -425,7 +425,7 @@ fn states<M>(
 ) -> Result<Vec<StateView<M::State>>, String>
 where
     M: Model,
-    M::Action: Debug + Clone,
+    M::Action: Debug,
     M::State: Debug + Clone,
 {
     let indices = path
@@ -454,14 +454,15 @@ where
         let mut actions = Vec::new();
         model.actions(last_state, &mut actions);
         for (action_index, action) in actions.into_iter().enumerate() {
-            if let Some(state) = model.next_state(last_state, action.clone()) {
-                let outcome = model.format_step(last_state, action.clone());
-                let svg = {
-                    let indices = indices.iter().copied().chain([action_index]);
-                    Path::try_from_indices(model, indices).and_then(|path| model.as_svg(path))
-                };
+            if let Some(state) = model.next_state(last_state, &action) {
+                let outcome = model.format_step(last_state, &action);
+                let label = model.format_action(&action);
+                // Each renderer takes ownership of its path. Replay only the prefix
+                // so we can append the step we just evaluated.
+                let svg = Path::try_from_indices(model, indices.iter().copied())
+                    .and_then(|prefix| model.as_svg(prefix.with_step(action, state.clone())));
                 results.push(StateView {
-                    action: Some(model.format_action(&action)),
+                    action: Some(label),
                     outcome,
                     properties: local_verdicts(&state, properties),
                     state: Some(state),
@@ -913,26 +914,28 @@ mod test {
     }
 
     #[test]
-    fn browsing_only_queries_actions_for_the_requested_state() {
+    fn browsing_the_initial_state_lists_its_actions_once() {
+        #[derive(Debug)]
+        struct Increment;
         struct Counter {
             actions_queried: std::cell::Cell<bool>,
         }
 
         impl Model for Counter {
             type State = usize;
-            type Action = ();
+            type Action = Increment;
 
             fn init_states(&self) -> Vec<usize> {
                 vec![0]
             }
 
-            fn actions(&self, state: &usize, actions: &mut Vec<()>) {
+            fn actions(&self, state: &usize, actions: &mut Vec<Increment>) {
                 assert_eq!(*state, 0, "queried actions for an unrequested state");
-                self.actions_queried.set(true);
-                actions.push(());
+                assert!(!self.actions_queried.replace(true));
+                actions.extend([Increment, Increment]);
             }
 
-            fn next_state(&self, state: &usize, _: ()) -> Option<usize> {
+            fn next_state(&self, state: &usize, _: &Increment) -> Option<usize> {
                 Some(state + 1)
             }
         }

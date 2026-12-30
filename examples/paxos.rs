@@ -316,7 +316,7 @@ fn properties() -> [Property<'static, <PaxosModel as Model>::State>; 2] {
 #[cfg(test)]
 #[test]
 fn can_model_paxos() {
-    use stateright::actor::ActorModelAction::Deliver;
+    use stateright::actor::{ActorModelAction::Deliver, Envelope};
 
     // BFS
     let model = PaxosModelCfg {
@@ -329,14 +329,14 @@ fn can_model_paxos() {
     report.assert_properties();
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
-        Deliver { src: 4.into(), dst: 1.into(), msg: Put(4, 'B') },
-        Deliver { src: 1.into(), dst: 0.into(), msg: Internal(Prepare { ballot: (1, 1.into()) }) },
-        Deliver { src: 0.into(), dst: 1.into(), msg: Internal(Prepared { ballot: (1, 1.into()), last_accepted: None }) },
-        Deliver { src: 1.into(), dst: 2.into(), msg: Internal(Accept { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) },
-        Deliver { src: 2.into(), dst: 1.into(), msg: Internal(Accepted { ballot: (1, 1.into()) }) },
-        Deliver { src: 1.into(), dst: 4.into(), msg: PutOk(4) },
-        Deliver { src: 1.into(), dst: 2.into(), msg: Internal(Decided { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) },
-        Deliver { src: 4.into(), dst: 2.into(), msg: Get(8) }
+        Deliver(Envelope { src: 4.into(), dst: 1.into(), msg: Put(4, 'B') }),
+        Deliver(Envelope { src: 1.into(), dst: 0.into(), msg: Internal(Prepare { ballot: (1, 1.into()) }) }),
+        Deliver(Envelope { src: 0.into(), dst: 1.into(), msg: Internal(Prepared { ballot: (1, 1.into()), last_accepted: None }) }),
+        Deliver(Envelope { src: 1.into(), dst: 2.into(), msg: Internal(Accept { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) }),
+        Deliver(Envelope { src: 2.into(), dst: 1.into(), msg: Internal(Accepted { ballot: (1, 1.into()) }) }),
+        Deliver(Envelope { src: 1.into(), dst: 4.into(), msg: PutOk(4) }),
+        Deliver(Envelope { src: 1.into(), dst: 2.into(), msg: Internal(Decided { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) }),
+        Deliver(Envelope { src: 4.into(), dst: 2.into(), msg: Get(8) })
     ]);
     assert_eq!(report.unique_state_count(), 16_668);
 
@@ -351,14 +351,14 @@ fn can_model_paxos() {
     report.assert_properties();
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
-        Deliver { src: 4.into(), dst: 1.into(), msg: Put(4, 'B') },
-        Deliver { src: 1.into(), dst: 0.into(), msg: Internal(Prepare { ballot: (1, 1.into()) }) },
-        Deliver { src: 0.into(), dst: 1.into(), msg: Internal(Prepared { ballot: (1, 1.into()), last_accepted: None }) },
-        Deliver { src: 1.into(), dst: 2.into(), msg: Internal(Accept { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) },
-        Deliver { src: 2.into(), dst: 1.into(), msg: Internal(Accepted { ballot: (1, 1.into()) }) },
-        Deliver { src: 1.into(), dst: 4.into(), msg: PutOk(4) },
-        Deliver { src: 1.into(), dst: 2.into(), msg: Internal(Decided { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) },
-        Deliver { src: 4.into(), dst: 2.into(), msg: Get(8) }
+        Deliver(Envelope { src: 4.into(), dst: 1.into(), msg: Put(4, 'B') }),
+        Deliver(Envelope { src: 1.into(), dst: 0.into(), msg: Internal(Prepare { ballot: (1, 1.into()) }) }),
+        Deliver(Envelope { src: 0.into(), dst: 1.into(), msg: Internal(Prepared { ballot: (1, 1.into()), last_accepted: None }) }),
+        Deliver(Envelope { src: 1.into(), dst: 2.into(), msg: Internal(Accept { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) }),
+        Deliver(Envelope { src: 2.into(), dst: 1.into(), msg: Internal(Accepted { ballot: (1, 1.into()) }) }),
+        Deliver(Envelope { src: 1.into(), dst: 4.into(), msg: PutOk(4) }),
+        Deliver(Envelope { src: 1.into(), dst: 2.into(), msg: Internal(Decided { ballot: (1, 1.into()), proposal: (4, 4.into(), 'B') }) }),
+        Deliver(Envelope { src: 4.into(), dst: 2.into(), msg: Get(8) })
     ]);
     assert_eq!(report.unique_state_count(), 16_668);
 }

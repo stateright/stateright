@@ -24,7 +24,7 @@ impl Model for Chain<'_> {
         }
     }
 
-    fn next_state(&self, state: &usize, _: ()) -> Option<usize> {
+    fn next_state(&self, state: &usize, _: &()) -> Option<usize> {
         Some(state + 1)
     }
 }
@@ -100,7 +100,7 @@ pub mod binary_clock {
             }
         }
 
-        fn next_state(&self, _state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        fn next_state(&self, _state: &Self::State, action: &Self::Action) -> Option<Self::State> {
             match action {
                 BinaryClockAction::GoLow => Some(0),
                 BinaryClockAction::GoHigh => Some(1),
@@ -144,8 +144,8 @@ pub mod dgraph {
             }
         }
 
-        fn next_state(&self, _: &Self::State, action: Self::Action) -> Option<Self::State> {
-            Some(action)
+        fn next_state(&self, _: &Self::State, action: &Self::Action) -> Option<Self::State> {
+            Some(*action)
         }
     }
 }
@@ -154,7 +154,7 @@ pub mod dgraph {
 pub mod function {
     use crate::*;
 
-    impl<T> Model for fn(Option<&T>, &mut Vec<T>) {
+    impl<T: Clone> Model for fn(Option<&T>, &mut Vec<T>) {
         type State = T;
         type Action = T;
         fn init_states(&self) -> Vec<Self::State> {
@@ -165,8 +165,8 @@ pub mod function {
         fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
             self(Some(state), actions);
         }
-        fn next_state(&self, _: &Self::State, action: Self::Action) -> Option<Self::State> {
-            Some(action)
+        fn next_state(&self, _: &Self::State, action: &Self::Action) -> Option<Self::State> {
+            Some(action.clone())
         }
     }
 }
@@ -203,9 +203,9 @@ pub mod linear_equation_solver {
             actions.push(Guess::IncreaseY);
         }
 
-        fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        fn next_state(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
             let (x, y) = *state;
-            match &action {
+            match action {
                 Guess::IncreaseX => Some((x.wrapping_add(1), y)),
                 Guess::IncreaseY => Some((x, y.wrapping_add(1))),
             }
@@ -235,7 +235,7 @@ pub mod panicker {
         fn next_state(
             &self,
             last_state: &Self::State,
-            action: Self::Action,
+            action: &Self::Action,
         ) -> Option<Self::State> {
             if *last_state == 5 {
                 panic!("reached panic state");

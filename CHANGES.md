@@ -18,7 +18,16 @@
 - The new `restrict` function replaces `Model::within_boundary` and
   `ActorModel::within_boundary`. You can now check or explore different
   subsets of the same model's state space.
+- `Model::next_state` and `Model::format_step` now borrow actions. Checking
+  and replay by index no longer require actions to implement `Clone` or
+  `PartialEq`.
 - `PathRecorder` and `StateRecorder` now work with models that borrow data.
+
+### Actor models
+
+- `ActorModelAction::Deliver` now takes an `Envelope`, just like `Drop`.
+- `Network::UnorderedNonDuplicating` now holds a `MessageMultiset`.
+  Comparing networks with `PartialOrd` now requires messages to implement `Ord`.
 
 ### Liveness and reachability
 
@@ -46,6 +55,8 @@
   could pass an invariant check simply because it found no counterexample.
   The verdict in that case is now `Unknown`. A simulation can still disprove
   an invariant or find an example that satisfies a `sometimes` property.
+- `Report::discovery` and `Report::assert_any_discovery` now return borrowed
+  paths. `Path::states` and `Path::actions` let you inspect them without cloning.
 - Checkers retain the first discovery for each property. With one search
   worker, BFS now reports a shortest path for `always` and `sometimes`
   discoveries even when the search continues. ([@ZeroDayTea])

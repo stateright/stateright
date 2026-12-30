@@ -12,12 +12,15 @@
 // ```
 
 use crate::actor::Id;
-use crate::util::{HashableHashMap, HashableHashSet};
+use crate::util::{HashableHashSet, hash_map_entries};
 use crate::{Rewrite, RewritePlan};
+use hashbrown::{HashMap, hash_map};
+use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
-use std::collections::{btree_map, hash_map, hash_set};
-use std::hash::Hash;
+use std::collections::{btree_map, hash_set};
+use std::fmt::{self, Debug, Formatter};
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 /// Indicates the source and destination for a message.
@@ -42,8 +45,52 @@ impl<Msg> Envelope<&Msg> {
     }
 }
 
+/// Counts the copies of each envelope in an unordered, nonduplicating network.
+/// Construct one with [`Network::new_unordered_nonduplicating`].
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
+#[serde(transparent)]
+pub struct MessageMultiset<Msg: Eq + Hash>(HashMap<Envelope<Msg>, usize, ahash::RandomState>);
+
+impl<Msg: Debug + Eq + Hash> Debug for MessageMultiset<Msg> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<Msg: Eq + Hash> Default for MessageMultiset<Msg> {
+    fn default() -> Self {
+        Self(HashMap::with_hasher(crate::stable::build_hasher()))
+    }
+}
+
+impl<Msg: Eq + Hash> Hash for MessageMultiset<Msg> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_map_entries(self.0.len(), &self.0, state);
+    }
+}
+
+impl<Msg: Ord + Hash> PartialOrd for MessageMultiset<Msg> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<Msg: Ord + Hash> Ord for MessageMultiset<Msg> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let mut left: Vec<_> = self.0.iter().collect();
+        let mut right: Vec<_> = other.0.iter().collect();
+        left.sort_unstable();
+        right.sort_unstable();
+        left.cmp(&right)
+    }
+}
+
 /// Represents a network of messages.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[expect(
+    clippy::derive_ord_xor_partial_ord,
+    reason = "Deriving PartialOrd would omit the Msg: Ord bound needed to sort multiset entries"
+)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, serde::Serialize)]
 pub enum Network<Msg>
 where
     Msg: Eq + Hash,
@@ -52,7 +99,7 @@ where
     UnorderedDuplicating(HashableHashSet<Envelope<Msg>>, Option<Envelope<Msg>>),
 
     /// Indicates that messages have no ordering (racing one another), and will not be redelivered.
-    UnorderedNonDuplicating(HashableHashMap<Envelope<Msg>, usize>),
+    UnorderedNonDuplicating(MessageMultiset<Msg>),
 
     /// Indicates that directed message flows between pairs of actors are ordered. Does not
     /// indicate any ordering across different flows. Each direction for a pair of actors is a
@@ -65,6 +112,12 @@ where
     ///
     /// [`ordered_reliable_link`]: crate::actor::ordered_reliable_link
     Ordered(BTreeMap<(Id, Id), VecDeque<Msg>>),
+}
+
+impl<Msg: Ord + Hash> PartialOrd for Network<Msg> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl<Msg> Network<Msg>
@@ -127,9 +180,7 @@ where
     pub fn new_unordered_nonduplicating(
         envelopes: impl IntoIterator<Item = Envelope<Msg>>,
     ) -> Self {
-        let mut this = Self::UnorderedNonDuplicating(HashableHashMap::with_hasher(
-            crate::stable::build_hasher(),
-        ));
+        let mut this = Self::UnorderedNonDuplicating(MessageMultiset::default());
         for env in envelopes {
             this.send(env);
         }
@@ -169,7 +220,7 @@ where
     pub fn iter_all(&self) -> NetworkIter<'_, Msg> {
         match self {
             Network::UnorderedDuplicating(set, _) => NetworkIter::UnorderedDuplicating(set.iter()),
-            Network::UnorderedNonDuplicating(multiset) => {
+            Network::UnorderedNonDuplicating(MessageMultiset(multiset)) => {
                 NetworkIter::UnorderedNonDuplicating(None, multiset.iter())
             }
             Network::Ordered(map) => NetworkIter::Ordered(None, map.iter()),
@@ -182,7 +233,7 @@ where
             Network::UnorderedDuplicating(set, _) => {
                 NetworkDeliverableIter::UnorderedDuplicating(set.iter())
             }
-            Network::UnorderedNonDuplicating(multiset) => {
+            Network::UnorderedNonDuplicating(MessageMultiset(multiset)) => {
                 NetworkDeliverableIter::UnorderedNonDuplicating(multiset.keys())
             }
             Network::Ordered(map) => NetworkDeliverableIter::Ordered(map.iter()),
@@ -194,7 +245,7 @@ where
     pub fn len(&self) -> usize {
         match self {
             Network::UnorderedDuplicating(set, _) => set.len(),
-            Network::UnorderedNonDuplicating(multiset) => multiset.values().sum(),
+            Network::UnorderedNonDuplicating(MessageMultiset(multiset)) => multiset.values().sum(),
             Network::Ordered(map) => map.values().map(VecDeque::len).sum(),
         }
     }
@@ -205,7 +256,7 @@ where
             Network::UnorderedDuplicating(set, _) => {
                 set.insert(envelope);
             }
-            Network::UnorderedNonDuplicating(multiset) => {
+            Network::UnorderedNonDuplicating(MessageMultiset(multiset)) => {
                 *multiset.entry(envelope).or_insert(0) += 1;
             }
             Network::Ordered(map) => {
@@ -216,99 +267,55 @@ where
         }
     }
 
-    pub(crate) fn on_deliver(&mut self, envelope: Envelope<Msg>)
+    pub(crate) fn clone_after_delivery(&self, envelope: &Envelope<Msg>) -> Self
     where
-        Msg: PartialEq,
+        Msg: Clone,
     {
-        match self {
-            Network::UnorderedDuplicating(_, last_msg) => {
-                // by remembering the last message delivered, a message that does not change the actor
-                // state can also produce a different fingerprint
-                last_msg.replace(envelope);
-            }
-            Network::UnorderedNonDuplicating(multiset) => match multiset.entry(envelope) {
-                hash_map::Entry::Occupied(mut entry) => {
-                    let value = *entry.get();
-                    assert!(value > 0);
-                    if value == 1 {
-                        entry.remove();
-                    } else {
-                        *entry.get_mut() -= 1;
-                    }
-                }
-                hash_map::Entry::Vacant(_) => {
-                    panic!("envelope not found");
-                }
-            },
-            Network::Ordered(map) => {
-                // Find the flow, then find the message in the flow, and finally remove the message
-                // from the flow. Flows must be non-empty (to ensure removing a message is the
-                // inverse of adding it), so also canonicalize by deleting the entire flow if it
-                // would be empty after removing the message.
-                let flow_entry = match map.entry((envelope.src, envelope.dst)) {
-                    Entry::Vacant(_) => panic!(
-                        "flow not found. src={:?}, dst={:?}",
-                        envelope.src, envelope.dst
-                    ),
-                    Entry::Occupied(flow) => flow,
-                };
-                let i = flow_entry
-                    .get()
-                    .iter()
-                    .position(|x| x == &envelope.msg)
-                    .expect("message not found");
-                if flow_entry.get().len() > 1 {
-                    flow_entry.into_mut().remove(i);
-                } else {
-                    flow_entry.remove();
-                }
-            }
+        if let Self::UnorderedDuplicating(set, _) = self {
+            // Avoid cloning the previous delivery just to overwrite it.
+            Self::UnorderedDuplicating(set.clone(), Some(envelope.clone()))
+        } else {
+            let mut next = self.clone();
+            next.remove(envelope);
+            next
         }
     }
 
-    pub(crate) fn on_drop(&mut self, envelope: Envelope<Msg>)
-    where
-        Msg: PartialEq,
-    {
+    pub(crate) fn remove(&mut self, envelope: &Envelope<Msg>) {
         match self {
             Network::UnorderedDuplicating(set, _) => {
-                set.remove(&envelope);
+                set.remove(envelope);
             }
-            Network::UnorderedNonDuplicating(multiset) => match multiset.entry(envelope) {
-                hash_map::Entry::Occupied(mut entry) => {
-                    let value = *entry.get();
-                    assert!(value > 0);
-                    if value == 1 {
-                        entry.remove();
-                    } else {
-                        *entry.get_mut() -= 1;
-                    }
-                }
-                hash_map::Entry::Vacant(_) => {
+            Network::UnorderedNonDuplicating(MessageMultiset(multiset)) => {
+                let hash_map::EntryRef::Occupied(mut entry) = multiset.entry_ref(envelope) else {
                     panic!("envelope not found");
+                };
+                assert!(*entry.get() > 0);
+                if *entry.get() == 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
                 }
-            },
+            }
             Network::Ordered(map) => {
-                // Find the flow, then find the message in the flow, and finally remove the message
-                // from the flow. Flows must be non-empty (to ensure removing a message is the
-                // inverse of adding it), so also canonicalize by deleting the entire flow if it
-                // would be empty after removing the message.
-                let flow_entry = match map.entry((envelope.src, envelope.dst)) {
+                let flow = match map.entry((envelope.src, envelope.dst)) {
                     Entry::Vacant(_) => panic!(
                         "flow not found. src={:?}, dst={:?}",
                         envelope.src, envelope.dst
                     ),
                     Entry::Occupied(flow) => flow,
                 };
-                let i = flow_entry
+                let i = flow
                     .get()
                     .iter()
                     .position(|x| x == &envelope.msg)
                     .expect("message not found");
-                if flow_entry.get().len() > 1 {
-                    flow_entry.into_mut().remove(i);
+                // Removing the last message must restore the network to its state
+                // before the first send, including the absence of this flow.
+                if flow.get().len() == 1 {
+                    flow.remove();
                 } else {
-                    flow_entry.remove();
+                    flow.into_mut().remove(i);
                 }
             }
         }
@@ -339,8 +346,14 @@ where
             Network::UnorderedDuplicating(set, last_msg) => {
                 Network::UnorderedDuplicating(set.rewrite(plan), last_msg.rewrite(plan))
             }
-            Network::UnorderedNonDuplicating(multiset) => {
-                Network::UnorderedNonDuplicating(multiset.rewrite(plan))
+            Network::UnorderedNonDuplicating(MessageMultiset(multiset)) => {
+                let mut rewritten = MessageMultiset::default();
+                rewritten.0.extend(
+                    multiset
+                        .iter()
+                        .map(|(env, count)| (env.rewrite(plan), *count)),
+                );
+                Network::UnorderedNonDuplicating(rewritten)
             }
             Network::Ordered(map) => Network::Ordered(map.rewrite(plan)),
         }
@@ -352,7 +365,7 @@ pub enum NetworkIter<'a, Msg> {
     UnorderedNonDuplicating(
         // active env/count to iterate over repeated sends
         Option<(Envelope<&'a Msg>, usize)>,
-        std::collections::hash_map::Iter<'a, Envelope<Msg>, usize>,
+        hash_map::Iter<'a, Envelope<Msg>, usize>,
     ),
     Ordered(
         // active channel/cursor to iterate over all messages of a channel
@@ -443,6 +456,39 @@ impl<'a, Msg> Iterator for NetworkDeliverableIter<'a, Msg> {
 mod test {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn multiset_ordering_distinguishes_messages_with_the_same_hash() {
+        #[derive(Eq, PartialEq, Ord, PartialOrd)]
+        struct Message(u8);
+        impl Hash for Message {
+            fn hash<H: Hasher>(&self, _: &mut H) {}
+        }
+
+        let network = |value| {
+            Network::new_unordered_nonduplicating([Envelope {
+                src: Id::from(0),
+                dst: Id::from(1),
+                msg: Message(value),
+            }])
+        };
+        assert_eq!(BTreeSet::from([network(1), network(2)]).len(), 2);
+    }
+
+    #[test]
+    fn delivery_and_loss_each_remove_one_copy() {
+        let envelope = Envelope {
+            src: Id::from(0),
+            dst: Id::from(1),
+            msg: "ping",
+        };
+        let original = Network::new_unordered_nonduplicating([envelope, envelope]);
+        let mut network = original.clone_after_delivery(&envelope);
+        assert_eq!(network.len(), 1);
+        network.remove(&envelope);
+        assert_eq!(network, Network::new_unordered_nonduplicating([]));
+    }
+
     #[test]
     fn can_enumerate_and_parse_names() {
         assert_eq!(

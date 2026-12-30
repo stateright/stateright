@@ -43,7 +43,7 @@ where
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ActorModelAction<Msg, Timer, Random> {
     /// A message can be delivered to an actor.
-    Deliver { src: Id, dst: Id, msg: Msg },
+    Deliver(Envelope<Msg>),
     /// A message can be dropped if the network is lossy.
     Drop(Envelope<Msg>),
     /// An actor can be notified after a timeout.
@@ -259,11 +259,7 @@ where
                     } // queued behind previous
                     prev_channel = Some(curr_channel);
                 }
-                actions.push(ActorModelAction::Deliver {
-                    src: env.src,
-                    dst: env.dst,
-                    msg: env.msg.clone(),
-                });
+                actions.push(ActorModelAction::Deliver(env.to_cloned_msg()));
             }
         }
 
@@ -313,7 +309,7 @@ where
             use ActorModelAction::*;
             let variant_order = |act: &ActorModelAction<_, _, _>| match act {
                 Drop(_) => 0,
-                Deliver { .. } => 1,
+                Deliver(_) => 1,
                 Timeout(_, _) => 2,
                 Crash(_) => 3,
                 Recover(_) => 4,
@@ -322,19 +318,7 @@ where
             let va = variant_order(a);
             let vb = variant_order(b);
             va.cmp(&vb).then_with(|| match (a, b) {
-                (
-                    Deliver {
-                        src: s1,
-                        dst: d1,
-                        msg: m1,
-                    },
-                    Deliver {
-                        src: s2,
-                        dst: d2,
-                        msg: m2,
-                    },
-                ) => s1.cmp(s2).then_with(|| d1.cmp(d2)).then_with(|| m1.cmp(m2)),
-                (Drop(e1), Drop(e2)) => e1.cmp(e2),
+                (Deliver(e1), Deliver(e2)) | (Drop(e1), Drop(e2)) => e1.cmp(e2),
                 (Timeout(id1, t1), Timeout(id2, t2)) => id1.cmp(id2).then_with(|| t1.cmp(t2)),
                 (Crash(id1), Crash(id2)) => id1.cmp(id2),
                 (Recover(id1), Recover(id2)) => id1.cmp(id2),
@@ -358,15 +342,20 @@ where
     fn next_state(
         &self,
         last_sys_state: &Self::State,
-        action: Self::Action,
+        action: &Self::Action,
     ) -> Option<Self::State> {
-        match action {
-            ActorModelAction::Drop(env) => {
+        match *action {
+            ActorModelAction::Drop(ref env) => {
                 let mut next_state = last_sys_state.clone();
-                next_state.network.on_drop(env);
+                next_state.network.remove(env);
                 Some(next_state)
             }
-            ActorModelAction::Deliver { src, dst: id, msg } => {
+            ActorModelAction::Deliver(ref delivery) => {
+                let Envelope {
+                    src,
+                    dst: id,
+                    ref msg,
+                } = *delivery;
                 let index = usize::from(id);
                 let last_actor_state = &last_sys_state.actor_states.get(index);
 
@@ -387,15 +376,8 @@ where
                 if is_no_op(&state, &out) && !matches!(self.init_network, Network::Ordered(_)) {
                     return None;
                 }
-                let history = (self.record_msg_in)(
-                    &self.cfg,
-                    &last_sys_state.history,
-                    Envelope {
-                        src,
-                        dst: id,
-                        msg: &msg,
-                    },
-                );
+                let env = Envelope { src, dst: id, msg };
+                let history = (self.record_msg_in)(&self.cfg, &last_sys_state.history, env);
 
                 // Update the state as necessary:
                 // - Drop delivered message if not a duplicating network.
@@ -407,9 +389,8 @@ where
                 // actor and history updates are a no-op. The current implementation is only
                 // safe if invariants do not relate to the existence of envelopes on the
                 // network.
-                let mut next_sys_state = last_sys_state.clone();
-                let env = Envelope { src, dst: id, msg };
-                next_sys_state.network.on_deliver(env);
+                let network = last_sys_state.network.clone_after_delivery(delivery);
+                let mut next_sys_state = last_sys_state.clone_with_network(network);
                 if let Cow::Owned(next_actor_state) = state {
                     next_sys_state.actor_states[index] = Arc::new(next_actor_state);
                 }
@@ -419,19 +400,19 @@ where
                 self.process_commands(id, out, &mut next_sys_state);
                 Some(next_sys_state)
             }
-            ActorModelAction::Timeout(id, timer) => {
+            ActorModelAction::Timeout(id, ref timer) => {
                 // Clone new state if necessary (otherwise early exit).
                 let index = usize::from(id);
                 let mut state = Cow::Borrowed(&*last_sys_state.actor_states[index]);
                 let mut out = Out::new();
-                self.actors[index].on_timeout(id, &mut state, &timer, &mut out);
-                if is_no_op_with_timer(&state, &out, &timer) {
+                self.actors[index].on_timeout(id, &mut state, timer, &mut out);
+                if is_no_op_with_timer(&state, &out, timer) {
                     return None;
                 }
                 let mut next_sys_state = last_sys_state.clone();
 
                 // Timer is no longer valid.
-                next_sys_state.timers_set[index].cancel(&timer);
+                next_sys_state.timers_set[index].cancel(timer);
 
                 if let Cow::Owned(next_actor_state) = state {
                     next_sys_state.actor_states[index] = Arc::new(next_actor_state);
@@ -464,14 +445,18 @@ where
                 self.process_commands(id, out, &mut next_sys_state);
                 Some(next_sys_state)
             }
-            ActorModelAction::SelectRandom { actor, key, random } => {
+            ActorModelAction::SelectRandom {
+                actor,
+                ref key,
+                ref random,
+            } => {
                 let actor_index = usize::from(actor);
                 let mut state = Cow::Borrowed(&*last_sys_state.actor_states[actor_index]);
                 let mut out = Out::new();
-                self.actors[actor_index].on_random(actor, &mut state, &random, &mut out);
+                self.actors[actor_index].on_random(actor, &mut state, random, &mut out);
                 let mut next_sys_state = last_sys_state.clone();
                 // This random choice is no longer valid.
-                next_sys_state.random_choices[actor_index].remove(&key);
+                next_sys_state.random_choices[actor_index].remove(key);
 
                 if let Cow::Owned(next_actor_state) = state {
                     next_sys_state.actor_states[actor_index] = Arc::new(next_actor_state);
@@ -484,7 +469,7 @@ where
 
     fn format_action(&self, action: &Self::Action) -> String {
         match action {
-            ActorModelAction::Deliver { src, dst, msg } => {
+            ActorModelAction::Deliver(Envelope { src, dst, msg }) => {
                 format!("{src:?} → {msg:?} → {dst:?}")
             }
             ActorModelAction::SelectRandom {
@@ -496,7 +481,7 @@ where
         }
     }
 
-    fn format_step(&self, last_state: &Self::State, action: Self::Action) -> Option<String>
+    fn format_step(&self, last_state: &Self::State, action: &Self::Action) -> Option<String>
     where
         Self::State: Debug,
     {
@@ -519,14 +504,18 @@ where
             }
         }
 
-        match action {
-            ActorModelAction::Drop(env) => Some(format!("DROP: {env:?}")),
-            ActorModelAction::Deliver { src, dst: id, msg } => {
+        match *action {
+            ActorModelAction::Drop(ref env) => Some(format!("DROP: {env:?}")),
+            ActorModelAction::Deliver(Envelope {
+                src,
+                dst: id,
+                ref msg,
+            }) => {
                 let index = usize::from(id);
                 let last_actor_state = last_state.actor_states.get(index)?.as_ref();
                 let mut actor_state = Cow::Borrowed(last_actor_state);
                 let mut out = Out::new();
-                self.actors[index].on_msg(id, &mut actor_state, src, msg, &mut out);
+                self.actors[index].on_msg(id, &mut actor_state, src, msg.clone(), &mut out);
                 Some(format!(
                     "{}",
                     ActorStep {
@@ -539,12 +528,12 @@ where
                     }
                 ))
             }
-            ActorModelAction::Timeout(id, timer) => {
+            ActorModelAction::Timeout(id, ref timer) => {
                 let index = usize::from(id);
                 let last_actor_state = last_state.actor_states.get(index)?.as_ref();
                 let mut actor_state = Cow::Borrowed(last_actor_state);
                 let mut out = Out::new();
-                self.actors[index].on_timeout(id, &mut actor_state, &timer, &mut out);
+                self.actors[index].on_timeout(id, &mut actor_state, timer, &mut out);
                 Some(format!(
                     "{}",
                     ActorStep {
@@ -588,13 +577,13 @@ where
             ActorModelAction::SelectRandom {
                 actor,
                 key: _,
-                random,
+                ref random,
             } => {
                 let index = usize::from(actor);
                 let last_actor_state = last_state.actor_states.get(index)?.as_ref();
                 let mut actor_state = Cow::Borrowed(last_actor_state);
                 let mut out = Out::new();
-                self.actors[index].on_random(actor, &mut actor_state, &random, &mut out);
+                self.actors[index].on_random(actor, &mut actor_state, random, &mut out);
                 Some(format!(
                     "{}",
                     ActorStep {
@@ -681,7 +670,7 @@ where
         for (time, (state, action)) in path.clone().into_iter().enumerate() {
             let time = time + 1; // action is for the next step
             match action {
-                Some(ActorModelAction::Deliver { src, dst: id, msg }) => {
+                Some(ActorModelAction::Deliver(Envelope { src, dst: id, msg })) => {
                     let src_time = *send_time.get(&(src, id, msg.clone())).unwrap_or(&0);
                     let (x1, y1) = plot(src.into(), src_time);
                     let (x2, y2) = plot(id.into(), time);
@@ -770,7 +759,7 @@ where
         for (time, (_state, action)) in path.into_iter().enumerate() {
             let time = time + 1; // action is for the next step
             match action {
-                Some(ActorModelAction::Deliver { dst: id, msg, .. }) => {
+                Some(ActorModelAction::Deliver(Envelope { dst: id, msg, .. })) => {
                     let (x, y) = plot(id.into(), time);
                     writeln!(
                         &mut svg,
@@ -1325,17 +1314,13 @@ mod test {
             accessor().into_iter().map(|p| p.into_actions()).collect()
         }
 
-        // The actions are named here for brevity. These implement `Copy`.
-        let deliver = ActorModelAction::<(), (), ()>::Deliver {
+        let envelope = Envelope {
             src: 0.into(),
-            msg: (),
             dst: 1.into(),
+            msg: (),
         };
-        let drop = ActorModelAction::<(), (), ()>::Drop(Envelope {
-            src: 0.into(),
-            msg: (),
-            dst: 1.into(),
-        });
+        let deliver = ActorModelAction::<(), (), ()>::Deliver(envelope);
+        let drop = ActorModelAction::<(), (), ()>::Drop(envelope);
 
         // Ordered networks can deliver/drop both messages.
         let ordered_lossless =

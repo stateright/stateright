@@ -64,16 +64,16 @@
 //! })];
 //! let report = model.check(&Specification::new(&properties));
 //! report.assert_discovery("less than max", vec![
-//!     ActorModelAction::Deliver {
+//!     ActorModelAction::Deliver(Envelope {
 //!         src: Id::from(1),
 //!         dst: Id::from(0),
 //!         msg: MsgWithTimestamp(1),
-//!     },
-//!     ActorModelAction::Deliver {
+//!     }),
+//!     ActorModelAction::Deliver(Envelope {
 //!         src: Id::from(0),
 //!         dst: Id::from(1),
 //!         msg: MsgWithTimestamp(2),
-//!     },
+//!     }),
 //! ]);
 //! assert_eq!(
 //!     report.discovery("less than max").unwrap().last_state().actor_states,

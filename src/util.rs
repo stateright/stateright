@@ -16,7 +16,7 @@
 //!     type Action = MyAction;
 //!     fn init_states(&self) -> Vec<Self::State> { vec![MyState::new()] }
 //!     fn actions(&self, _state: &Self::State, actions: &mut Vec<Self::Action>) {}
-//!     fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
+//!     fn next_state(&self, last_state: &Self::State, action: &Self::Action) -> Option<Self::State> {
 //!         None
 //!     }
 //! }
@@ -43,7 +43,7 @@
 //! #     type Action = MyAction;
 //! #     fn init_states(&self) -> Vec<Self::State> { vec![MyState::new()] }
 //! #     fn actions(&self, _state: &Self::State, actions: &mut Vec<Self::Action>) {}
-//! #     fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
+//! #     fn next_state(&self, last_state: &Self::State, action: &Self::Action) -> Option<Self::State> {
 //! #         None
 //! #     }
 //! # }
@@ -352,29 +352,40 @@ impl<K: Eq + Hash, V, S: BuildHasher + Default> FromIterator<(K, V)> for Hashabl
 
 impl<K: Hash, V: Hash, S> Hash for HashableHashMap<K, V, S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Adjacent collections must preserve the boundary between them.
-        self.0.len().hash(state);
-        BUFFER.with(|buffer| {
-            // The cached buffer might already be in use farther up the call stack, so the
-            // algorithm reverts to a fallback as needed.
-            let fallback = RefCell::new(Vec::new());
-
-            let mut buffer = buffer
-                .try_borrow_mut()
-                .unwrap_or_else(|_| fallback.borrow_mut());
-            buffer.clear();
-            buffer.extend(self.0.iter().map(|(k, v)| {
-                let mut inner_hasher = crate::stable::hasher();
-                k.hash(&mut inner_hasher);
-                v.hash(&mut inner_hasher);
-                inner_hasher.finish()
-            }));
-            buffer.sort_unstable();
-            for hash in &*buffer {
-                state.write_u64(*hash);
-            }
-        });
+        hash_map_entries(self.0.len(), &self.0, state);
     }
+}
+
+pub(crate) fn hash_map_entries<K: Hash, V: Hash, H: Hasher>(
+    len: usize,
+    entries: impl IntoIterator<Item = (K, V)>,
+    state: &mut H,
+) {
+    // Adjacent collections must preserve the boundary between them.
+    len.hash(state);
+    if len == 0 {
+        return;
+    }
+    BUFFER.with(|buffer| {
+        // The cached buffer might already be in use farther up the call stack, so the
+        // algorithm reverts to a fallback as needed.
+        let fallback = RefCell::new(Vec::new());
+
+        let mut buffer = buffer
+            .try_borrow_mut()
+            .unwrap_or_else(|_| fallback.borrow_mut());
+        buffer.clear();
+        buffer.extend(entries.into_iter().map(|(k, v)| {
+            let mut inner_hasher = crate::stable::hasher();
+            k.hash(&mut inner_hasher);
+            v.hash(&mut inner_hasher);
+            inner_hasher.finish()
+        }));
+        buffer.sort_unstable();
+        for hash in &*buffer {
+            state.write_u64(*hash);
+        }
+    });
 }
 
 impl<'a, K, V, S> IntoIterator for &'a HashableHashMap<K, V, S> {

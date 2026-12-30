@@ -170,8 +170,8 @@ impl Model for State {
         }
     }
 
-    fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
-        match action {
+    fn next_state(&self, last_state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+        match *action {
             Action::Read(n) => {
                 // Read the shared state into the specified thread's local state.
                 let mut state = last_state.clone();

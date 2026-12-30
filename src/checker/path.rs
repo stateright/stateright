@@ -7,8 +7,8 @@ use std::fmt::{Debug, Display, Formatter, Write};
 /// state and following zero or more enabled actions.
 ///
 /// A path may end in a cycle, returning to the state at [`Path::loop_start`].
-/// Use [`Path::into_vec`] for the states and actions or [`Path::into_actions`]
-/// for just the actions.
+/// Use [`Path::states`] and [`Path::actions`] to inspect the path, or
+/// [`Path::into_vec`] to take ownership of its steps.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Path<State, Action> {
     steps: Vec<(State, Option<Action>)>,
@@ -27,10 +27,15 @@ pub(super) fn encode_indices(indices: impl IntoIterator<Item = usize>) -> String
 }
 
 impl<State, Action> Path<State, Action> {
+    pub(crate) fn with_step(mut self, action: Action, next: State) -> Self {
+        self.steps.last_mut().unwrap().1 = Some(action);
+        self.steps.push((next, None));
+        self
+    }
+
     pub(crate) fn from_action_indices<M>(model: &M, indices: &[usize]) -> Self
     where
         M: Model<State = State, Action = Action>,
-        Action: Clone,
     {
         Self::replay(model, indices.iter().copied()).unwrap_or_else(|why| {
             panic!(
@@ -45,7 +50,6 @@ impl<State, Action> Path<State, Action> {
     fn replay<M>(model: &M, mut indices: impl Iterator<Item = usize>) -> Result<Self, String>
     where
         M: Model<State = State, Action = Action>,
-        Action: Clone,
     {
         let initial_index = indices.next().ok_or("missing initial state index")?;
         let initial_states = model.init_states();
@@ -62,7 +66,7 @@ impl<State, Action> Path<State, Action> {
             let action = candidates.drain(..).nth(index).ok_or_else(|| {
                 format!("step {step} has no action at index {index}. Available action indices: 0..{count}")
             })?;
-            let next = model.next_state(&state, action.clone()).ok_or_else(|| {
+            let next = model.next_state(&state, &action).ok_or_else(|| {
                 format!("step {step} uses disabled action at index {index}. Candidate action indices: 0..{count}")
             })?;
             steps.push((state, Some(action)));
@@ -93,15 +97,10 @@ impl<State, Action> Path<State, Action> {
         let mut candidates = Vec::new();
         for action in actions {
             model.actions(&state, &mut candidates);
-            let (index, next) = candidates
+            let (selected, next) = candidates
                 .drain(..)
-                .enumerate()
-                .filter(|(_, a)| a == action)
-                .find_map(|(i, a)| model.next_state(&state, a).map(|s| (i, s)))?;
-            // next_state consumed the action. Regenerate it for the path
-            // so callers need not implement Clone.
-            model.actions(&state, &mut candidates);
-            let selected = candidates.drain(..).nth(index)?;
+                .filter(|a| a == action)
+                .find_map(|a| model.next_state(&state, &a).map(|next| (a, next)))?;
             steps.push((state, Some(selected)));
             state = next;
         }
@@ -121,7 +120,6 @@ impl<State, Action> Path<State, Action> {
     pub fn try_from_indices<M>(model: &M, indices: impl IntoIterator<Item = usize>) -> Option<Self>
     where
         M: Model<State = State, Action = Action>,
-        Action: Clone,
     {
         Self::replay(model, indices.into_iter()).ok()
     }
@@ -141,6 +139,16 @@ impl<State, Action> Path<State, Action> {
     /// Extracts the last state.
     pub fn last_state(&self) -> &State {
         &self.steps.last().unwrap().0
+    }
+
+    /// Visit the states in order, including the initial and final states.
+    pub fn states(&self) -> impl Iterator<Item = &State> {
+        self.steps.iter().map(|(state, _)| state)
+    }
+
+    /// Visit the actions in the order they were taken.
+    pub fn actions(&self) -> impl Iterator<Item = &Action> {
+        self.steps.iter().filter_map(|(_, action)| action.as_ref())
     }
 
     /// Extracts the states.
@@ -191,7 +199,7 @@ impl<State, Action> Path<State, Action> {
                 .drain(..)
                 .position(|a| {
                     Some(&a) == action.as_ref()
-                        && model.next_state(state, a).as_ref() == Some(&pair[1].0)
+                        && model.next_state(state, &a).as_ref() == Some(&pair[1].0)
                 })
                 .expect("Step missing from model")
         });
@@ -229,7 +237,45 @@ mod test {
     use super::*;
     use crate::restrict;
 
-    #[derive(Clone)]
+    #[test]
+    fn checking_and_replay_do_not_require_cloneable_actions() {
+        use crate::{DfsChecker, Property, Simulator, Specification, UniformChooser};
+
+        struct Advance;
+        struct Counter;
+        impl Model for Counter {
+            type State = u8;
+            type Action = Advance;
+
+            fn init_states(&self) -> Vec<u8> {
+                vec![0]
+            }
+            fn actions(&self, state: &u8, actions: &mut Vec<Advance>) {
+                if *state < 2 {
+                    actions.push(Advance);
+                }
+            }
+            fn next_state(&self, state: &u8, _: &Advance) -> Option<u8> {
+                Some(state + 1)
+            }
+        }
+
+        let properties = [Property::sometimes("two", &|s: &u8| *s == 2)];
+        let spec = Specification::new(&properties);
+        for report in [
+            Counter.check(&spec),
+            DfsChecker::default().check(&Counter, &spec),
+            Simulator::default().check(&Counter, &spec, 0, UniformChooser),
+        ] {
+            assert_eq!(report.encode_discovery("two").as_deref(), Some("0/0/0"));
+            let path = report.discovery("two").unwrap();
+            assert!(path.states().copied().eq([0, 1, 2]));
+            assert_eq!(report.assert_any_discovery("two").actions().count(), 2);
+        }
+        let path = Path::try_from_indices(&Counter, [0, 0, 0]).unwrap();
+        assert_eq!(path.into_states(), [0, 1, 2]);
+    }
+
     struct Route {
         minutes: u8,
         destination: u8,
@@ -258,7 +304,7 @@ mod test {
                 }),
             );
         }
-        fn next_state(&self, elapsed: &u8, route: Route) -> Option<u8> {
+        fn next_state(&self, elapsed: &u8, route: &Route) -> Option<u8> {
             route.open.then_some(elapsed + route.minutes)
         }
     }

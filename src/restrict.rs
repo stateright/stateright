@@ -21,7 +21,7 @@ use std::fmt::Debug;
 ///
 ///     fn init_states(&self) -> Vec<u32> { vec![0] }
 ///     fn actions(&self, _: &u32, actions: &mut Vec<()>) { actions.push(()); }
-///     fn next_state(&self, n: &u32, _: ()) -> Option<u32> { n.checked_add(1) }
+///     fn next_state(&self, n: &u32, _: &()) -> Option<u32> { n.checked_add(1) }
 /// }
 ///
 /// let properties = [Property::eventually("reaches 11", &|n: &u32| *n == 11)];
@@ -66,7 +66,7 @@ impl<M: Model, F: Fn(&M::State) -> bool> Model for Restricted<'_, M, F> {
         self.model.actions(state, actions)
     }
 
-    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+    fn next_state(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
         self.model.next_state(state, action).filter(&self.allowed)
     }
 
@@ -77,7 +77,7 @@ impl<M: Model, F: Fn(&M::State) -> bool> Model for Restricted<'_, M, F> {
         self.model.format_action(action)
     }
 
-    fn format_step(&self, state: &Self::State, action: Self::Action) -> Option<String>
+    fn format_step(&self, state: &Self::State, action: &Self::Action) -> Option<String>
     where
         Self::State: Debug,
     {
@@ -150,10 +150,10 @@ mod tests {
             assert_eq!(report.encode_discovery("two").as_deref(), Some("0/1"));
             assert_eq!(report.encode_discovery("not three").as_deref(), Some("1"));
             let path = report.assert_any_discovery("not three");
-            assert_eq!(path.into_states(), [3]);
+            assert_eq!(path.states().copied().collect::<Vec<_>>(), [3]);
             let path = report.assert_any_discovery("two");
             assert_eq!(path.encode(&model), "0/1");
-            assert_eq!(path.into_states(), [1, 2]);
+            assert_eq!(path.states().copied().collect::<Vec<_>>(), [1, 2]);
             report.assert_discovery("two", vec![2]);
         }
     }
@@ -235,7 +235,7 @@ mod tests {
             let path = report.assert_any_discovery("exit");
             assert_eq!(path.encode(&model), "0/1");
             assert_eq!(path.loop_start(), Some(0));
-            assert_eq!(path.into_states(), [1, 1]);
+            assert_eq!(path.states().copied().collect::<Vec<_>>(), [1, 1]);
             report.assert_discovery("exit", vec![1]);
         }
     }

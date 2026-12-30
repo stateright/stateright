@@ -97,9 +97,9 @@ impl Model for TwoPhaseSys {
         }
     }
 
-    fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
+    fn next_state(&self, last_state: &Self::State, action: &Self::Action) -> Option<Self::State> {
         let mut state = last_state.clone();
-        match action {
+        match *action {
             Action::TmRcvPrepared(rm) => {
                 state.tm_prepared[rm] = true;
             }

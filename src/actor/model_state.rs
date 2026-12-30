@@ -94,12 +94,18 @@ where
     H: Clone,
 {
     fn clone(&self) -> Self {
+        self.clone_with_network(self.network.clone())
+    }
+}
+
+impl<A: Actor, H: Clone> ActorModelState<A, H> {
+    pub(super) fn clone_with_network(&self, network: Network<A::Msg>) -> Self {
         ActorModelState {
             actor_states: self.actor_states.clone(),
             history: self.history.clone(),
             timers_set: self.timers_set.clone(),
             random_choices: self.random_choices.clone(),
-            network: self.network.clone(),
+            network,
             crashed: self.crashed.clone(),
             actor_storages: self.actor_storages.clone(),
         }

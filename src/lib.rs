@@ -57,7 +57,7 @@
 //!         ]);
 //!     }
 //!
-//!     fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
+//!     fn next_state(&self, last_state: &Self::State, action: &Self::Action) -> Option<Self::State> {
 //!         let empty = last_state.iter().position(|x| *x == 0).unwrap();
 //!         let empty_y = empty / 3;
 //!         let empty_x = empty % 3;
@@ -185,11 +185,12 @@ pub trait Model: Sized {
     fn init_states(&self) -> Vec<Self::State>;
 
     /// Append the candidate actions for this state in a consistent order.
+    /// Checkers reuse the vector across states.
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>);
 
     /// Return the successor state, or `None` if the action is disabled.
     /// Returning `Some` with an unchanged state represents an enabled self-loop.
-    fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State>;
+    fn next_state(&self, last_state: &Self::State, action: &Self::Action) -> Option<Self::State>;
 
     /// Converts an action of this model to a more intuitive representation (e.g. for Explorer).
     fn format_action(&self, action: &Self::Action) -> String
@@ -200,7 +201,7 @@ pub trait Model: Sized {
     }
 
     /// Converts a step of this model to a more intuitive representation (e.g. for Explorer).
-    fn format_step(&self, last_state: &Self::State, action: Self::Action) -> Option<String>
+    fn format_step(&self, last_state: &Self::State, action: &Self::Action) -> Option<String>
     where
         Self::State: Debug,
     {
@@ -216,17 +217,13 @@ pub trait Model: Sized {
 
     /// Return each enabled action paired with its successor state.
     fn next_steps(&self, last_state: &Self::State) -> Vec<(Self::Action, Self::State)> {
-        // Must generate the actions twice because they are consumed by `next_state`.
-        let mut actions1 = Vec::new();
-        let mut actions2 = Vec::new();
-        self.actions(last_state, &mut actions1);
-        self.actions(last_state, &mut actions2);
-        actions1
+        let mut actions = Vec::new();
+        self.actions(last_state, &mut actions);
+        actions
             .into_iter()
-            .zip(actions2)
-            .filter_map(|(action1, action2)| {
-                self.next_state(last_state, action1)
-                    .map(|state| (action2, state))
+            .filter_map(|action| {
+                self.next_state(last_state, &action)
+                    .map(|state| (action, state))
             })
             .collect()
     }
@@ -238,7 +235,7 @@ pub trait Model: Sized {
         self.actions(last_state, &mut actions);
         actions
             .into_iter()
-            .filter_map(|action| self.next_state(last_state, action))
+            .filter_map(|action| self.next_state(last_state, &action))
             .collect()
     }
 
@@ -253,7 +250,6 @@ pub trait Model: Sized {
     where
         Self: Send + Sync,
         Self::State: Hash + Send + Sync + Clone + PartialEq,
-        Self::Action: Clone + PartialEq,
     {
         BfsChecker::default().check(self, spec)
     }
@@ -271,7 +267,7 @@ pub trait Model: Sized {
     /// ```
     fn explore(&self, address: impl std::net::ToSocketAddrs) -> std::io::Result<()>
     where
-        Self::Action: Debug + Clone,
+        Self::Action: Debug,
         Self::State: Debug + Clone,
     {
         explorer::serve(address, self)
@@ -524,7 +520,7 @@ impl Model for () {
     fn actions(&self, _: &Self::State, actions: &mut Vec<Self::Action>) {
         actions.push(())
     }
-    fn next_state(&self, _: &Self::State, _: Self::Action) -> Option<Self::State> {
+    fn next_state(&self, _: &Self::State, _: &Self::Action) -> Option<Self::State> {
         Some(())
     }
 }

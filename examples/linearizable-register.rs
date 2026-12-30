@@ -269,7 +269,7 @@ fn properties() -> [Property<'static, <AbdModel as Model>::State>; 2] {
 #[cfg(test)]
 #[test]
 fn can_model_linearizable_register() {
-    use stateright::actor::ActorModelAction::Deliver;
+    use stateright::actor::{ActorModelAction::Deliver, Envelope};
 
     // BFS
     let model = AbdModelCfg {
@@ -282,17 +282,17 @@ fn can_model_linearizable_register() {
     report.assert_properties();
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
-        Deliver { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') },
-        Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(Query(3)) },
-        Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(AckQuery(3, (0, Id::from(0)), '\u{0}')) },
-        Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(Record(3, (1, Id::from(1)), 'B')) },
-        Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(AckRecord(3)) },
-        Deliver { src: Id::from(1), dst: Id::from(3), msg: PutOk(3) },
-        Deliver { src: Id::from(3), dst: Id::from(0), msg: Get(6) },
-        Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(Query(6)) },
-        Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(AckQuery(6, (1, Id::from(1)), 'B')) },
-        Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(Record(6, (1, Id::from(1)), 'B')) },
-        Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(AckRecord(6)) },
+        Deliver(Envelope { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(0), msg: Internal(Query(3)) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(1), msg: Internal(AckQuery(3, (0, Id::from(0)), '\u{0}')) }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(0), msg: Internal(Record(3, (1, Id::from(1)), 'B')) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(1), msg: Internal(AckRecord(3)) }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(3), msg: PutOk(3) }),
+        Deliver(Envelope { src: Id::from(3), dst: Id::from(0), msg: Get(6) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(1), msg: Internal(Query(6)) }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(0), msg: Internal(AckQuery(6, (1, Id::from(1)), 'B')) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(1), msg: Internal(Record(6, (1, Id::from(1)), 'B')) }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(0), msg: Internal(AckRecord(6)) }),
     ]);
     assert_eq!(report.unique_state_count(), 544);
 
@@ -307,17 +307,17 @@ fn can_model_linearizable_register() {
     report.assert_properties();
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
-        Deliver { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') },
-        Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(Query(3)) },
-        Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(AckQuery(3, (0, Id::from(0)), '\u{0}')) },
-        Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(Record(3, (1, Id::from(1)), 'B')) },
-        Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(AckRecord(3)) },
-        Deliver { src: Id::from(1), dst: Id::from(3), msg: PutOk(3) },
-        Deliver { src: Id::from(3), dst: Id::from(0), msg: Get(6) },
-        Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(Query(6)) },
-        Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(AckQuery(6, (1, Id::from(1)), 'B')) },
-        Deliver { src: Id::from(0), dst: Id::from(1), msg: Internal(Record(6, (1, Id::from(1)), 'B')) },
-        Deliver { src: Id::from(1), dst: Id::from(0), msg: Internal(AckRecord(6)) },
+        Deliver(Envelope { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(0), msg: Internal(Query(3)) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(1), msg: Internal(AckQuery(3, (0, Id::from(0)), '\u{0}')) }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(0), msg: Internal(Record(3, (1, Id::from(1)), 'B')) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(1), msg: Internal(AckRecord(3)) }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(3), msg: PutOk(3) }),
+        Deliver(Envelope { src: Id::from(3), dst: Id::from(0), msg: Get(6) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(1), msg: Internal(Query(6)) }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(0), msg: Internal(AckQuery(6, (1, Id::from(1)), 'B')) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(1), msg: Internal(Record(6, (1, Id::from(1)), 'B')) }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(0), msg: Internal(AckRecord(6)) }),
     ]);
     assert_eq!(report.unique_state_count(), 544);
 }

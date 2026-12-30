@@ -15,6 +15,7 @@ keywords = ["actor", "model-checking", "paxos", "raft", "simulation"]
 
 [dependencies]
 ahash = "0.8"
+hashbrown = { version = "0.14", default-features = false, features = ["serde"] }
 tiny_http = "0.12"
 choice = "0.0.2"
 crossbeam-utils = "0.8"

@@ -31,7 +31,6 @@ impl DfsRun {
     where
         M: Model + Send + Sync + 's,
         M::State: Hash + Send + Clone + PartialEq + 's,
-        M::Action: Clone + PartialEq,
     {
         let model = context.model;
         let symmetry = options.symmetry;
@@ -180,7 +179,6 @@ impl DfsRun {
         symmetry: Option<fn(&M::State) -> M::State>,
     ) where
         M::State: Hash + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         let model = context.model;
         let properties = context.spec.properties;
@@ -266,7 +264,7 @@ impl DfsRun {
             // Otherwise enqueue newly generated states (with related metadata).
             model.actions(&state, &mut actions);
             for (action_idx, action) in actions.drain(..).enumerate() {
-                let next_state = match model.next_state(&state, action) {
+                let next_state = match model.next_state(&state, &action) {
                     None => continue,
                     Some(next_state) => next_state,
                 };
@@ -394,8 +392,11 @@ mod test {
 
         // DFS found this example...
         assert_eq!(
-            report.discovery("solvable").unwrap().into_actions(),
-            vec![Guess::IncreaseY; 27]
+            report
+                .assert_any_discovery("solvable")
+                .actions()
+                .collect::<Vec<_>>(),
+            [&Guess::IncreaseY; 27]
         ); // (2*0 + 10*27) % 256 == 14
         // ... but there are of course other solutions, such as the following.
         report.assert_discovery(
@@ -449,8 +450,12 @@ mod test {
                 actions.push(Id::from(0));
                 actions.push(Id::from(1));
             }
-            fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
-                let i = usize::from(action);
+            fn next_state(
+                &self,
+                state: &Self::State,
+                action: &Self::Action,
+            ) -> Option<Self::State> {
+                let i = usize::from(*action);
                 let mut state = state.clone();
                 match state.0[i] {
                     ProcState::Loading => state.0[i] = ProcState::Running,

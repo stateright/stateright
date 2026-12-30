@@ -102,7 +102,7 @@ fn properties() -> [Property<'static, <SingleCopyModel as Model>::State>; 2] {
 #[cfg(test)]
 #[test]
 fn can_model_single_copy_register() {
-    use stateright::actor::ActorModelAction::Deliver;
+    use stateright::actor::{ActorModelAction::Deliver, Envelope};
 
     // Linearizable if only one server. DFS for this one.
     let model = SingleCopyModelCfg {
@@ -115,9 +115,9 @@ fn can_model_single_copy_register() {
     report.assert_properties();
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
-        Deliver { src: Id::from(2), dst: Id::from(0), msg: Put(2, 'B') },
-        Deliver { src: Id::from(0), dst: Id::from(2), msg: PutOk(2) },
-        Deliver { src: Id::from(2), dst: Id::from(0), msg: Get(4) },
+        Deliver(Envelope { src: Id::from(2), dst: Id::from(0), msg: Put(2, 'B') }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(2), msg: PutOk(2) }),
+        Deliver(Envelope { src: Id::from(2), dst: Id::from(0), msg: Get(4) }),
     ]);
     assert_eq!(report.unique_state_count(), 93);
 
@@ -131,17 +131,17 @@ fn can_model_single_copy_register() {
     let report = model.check(&Specification::new(&properties()));
     #[rustfmt::skip]
     report.assert_discovery("linearizable", vec![
-        Deliver { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') },
-        Deliver { src: Id::from(1), dst: Id::from(3), msg: PutOk(3) },
-        Deliver { src: Id::from(3), dst: Id::from(0), msg: Get(6) },
-        Deliver { src: Id::from(0), dst: Id::from(3), msg: GetOk(6, '\u{0}') },
+        Deliver(Envelope { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(3), msg: PutOk(3) }),
+        Deliver(Envelope { src: Id::from(3), dst: Id::from(0), msg: Get(6) }),
+        Deliver(Envelope { src: Id::from(0), dst: Id::from(3), msg: GetOk(6, '\u{0}') }),
     ]);
     #[rustfmt::skip]
     report.assert_discovery("value chosen", vec![
-        Deliver { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') },
-        Deliver { src: Id::from(1), dst: Id::from(3), msg: PutOk(3) },
-        Deliver { src: Id::from(2), dst: Id::from(0), msg: Put(2, 'A') },
-        Deliver { src: Id::from(3), dst: Id::from(0), msg: Get(6) },
+        Deliver(Envelope { src: Id::from(3), dst: Id::from(1), msg: Put(3, 'B') }),
+        Deliver(Envelope { src: Id::from(1), dst: Id::from(3), msg: PutOk(3) }),
+        Deliver(Envelope { src: Id::from(2), dst: Id::from(0), msg: Put(2, 'A') }),
+        Deliver(Envelope { src: Id::from(3), dst: Id::from(0), msg: Get(6) }),
     ]);
     assert_eq!(report.unique_state_count(), 54);
 }

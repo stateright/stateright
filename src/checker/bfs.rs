@@ -37,7 +37,6 @@ impl BfsRun {
     where
         M: Model + Send + Sync + 's,
         M::State: Hash + Send + Clone + PartialEq + 's,
-        M::Action: Clone + PartialEq,
     {
         let model = context.model;
         let target_state_count = options.target_state_count;
@@ -185,7 +184,6 @@ impl BfsRun {
         global_max_depth: &AtomicUsize,
     ) where
         M::State: Hash + Clone + PartialEq,
-        M::Action: Clone + PartialEq,
     {
         let model = context.model;
         let properties = context.spec.properties;
@@ -272,7 +270,7 @@ impl BfsRun {
             // Otherwise enqueue newly generated states (with related metadata).
             model.actions(&state, &mut actions);
             for (action_idx, action) in actions.drain(..).enumerate() {
-                let next_state = model.next_state(&state, action);
+                let next_state = model.next_state(&state, &action);
                 if next_state.is_none() {
                     continue;
                 }
@@ -371,9 +369,12 @@ mod test {
 
         // bfs found this example...
         assert_eq!(
-            report.discovery("solvable").unwrap().into_actions(),
+            report
+                .assert_any_discovery("solvable")
+                .actions()
+                .collect::<Vec<_>>(),
             // (2*2 + 10*1) % 256 == 14
-            vec![Guess::IncreaseX, Guess::IncreaseX, Guess::IncreaseY,]
+            [&Guess::IncreaseX, &Guess::IncreaseX, &Guess::IncreaseY]
         );
         // ... but there are of course other solutions, such as the following.
         report.assert_discovery(
