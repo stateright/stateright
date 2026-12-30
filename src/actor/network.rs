@@ -363,12 +363,12 @@ where
 pub enum NetworkIter<'a, Msg> {
     UnorderedDuplicating(hash_set::Iter<'a, Envelope<Msg>>),
     UnorderedNonDuplicating(
-        // active env/count to iterate over repeated sends
+        // Envelope and number of copies left to return.
         Option<(Envelope<&'a Msg>, usize)>,
         hash_map::Iter<'a, Envelope<Msg>, usize>,
     ),
     Ordered(
-        // active channel/cursor to iterate over all messages of a channel
+        // Channel and index of the next message to return.
         Option<(Id, Id, &'a VecDeque<Msg>, usize)>,
         btree_map::Iter<'a, (Id, Id), VecDeque<Msg>>,
     ),
@@ -384,40 +384,33 @@ impl<'a, Msg> Iterator for NetworkIter<'a, Msg> {
                 msg: &env.msg,
             }),
             NetworkIter::UnorderedNonDuplicating(active, it) => {
-                if let Some((env, count)) = active {
-                    // invariant: count > 1
-                    let env = *env; // to avoid holding a reference inside active
-                    *count -= 1;
-                    if *count == 0 {
-                        *active = None;
+                let (env, remaining) = match active.take() {
+                    Some(entry) => entry,
+                    None => {
+                        let (&Envelope { src, dst, ref msg }, &count) = it.next()?;
+                        (Envelope { src, dst, msg }, count)
                     }
-                    return Some(env);
+                };
+                if remaining > 1 {
+                    *active = Some((env, remaining - 1));
                 }
-                it.next().map(|(env, count)| {
-                    let env = Envelope {
-                        src: env.src,
-                        dst: env.dst,
-                        msg: &env.msg,
-                    };
-                    if *count > 1 {
-                        *active = Some((env, *count));
-                    }
-                    env
-                })
+                Some(env)
             }
             NetworkIter::Ordered(active, it) => {
-                if let Some((src, dst, messages, index)) = active {
-                    let msg = messages.get(*index).unwrap(); // messages.len() > 1
-                    return Some(Envelope {
-                        src: *src,
-                        dst: *dst,
-                        msg,
-                    });
+                let (src, dst, messages, index) = match active.take() {
+                    Some(channel) => channel,
+                    None => {
+                        let (&(src, dst), messages) = it.next()?;
+                        (src, dst, messages, 0)
+                    }
+                };
+                if index + 1 < messages.len() {
+                    *active = Some((src, dst, messages, index + 1));
                 }
-                it.next().map(|(&(src, dst), messages)| {
-                    let msg = messages.front().unwrap(); // messages.len() > 1
-                    *active = Some((src, dst, messages, 0));
-                    Envelope { src, dst, msg }
+                Some(Envelope {
+                    src,
+                    dst,
+                    msg: &messages[index],
                 })
             }
         }
@@ -473,6 +466,34 @@ mod test {
             }])
         };
         assert_eq!(BTreeSet::from([network(1), network(2)]).len(), 2);
+    }
+
+    #[test]
+    fn iter_all_returns_each_queued_copy_once() {
+        let packet = |src, dst, msg| Envelope {
+            src: Id::from(src),
+            dst: Id::from(dst),
+            msg,
+        };
+        let entries = [
+            packet(0, 1, 'b'),
+            packet(0, 1, 'a'),
+            packet(0, 1, 'b'),
+            packet(1, 2, 'c'),
+        ];
+        let messages = |n: Network<char>| {
+            // Stop after one extra copy in case the iterator repeats forever.
+            n.iter_all()
+                .take(entries.len() + 1)
+                .map(|e| e.to_cloned_msg())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(messages(Network::new_ordered(entries)), entries);
+        let mut unordered = messages(Network::new_unordered_nonduplicating(entries));
+        let mut expected = entries;
+        expected.sort_unstable();
+        unordered.sort_unstable();
+        assert_eq!(unordered, expected);
     }
 
     #[test]

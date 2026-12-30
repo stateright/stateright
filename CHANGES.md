@@ -28,6 +28,8 @@
 - `ActorModelAction::Deliver` now takes an `Envelope`, just like `Drop`.
 - `Network::UnorderedNonDuplicating` now holds a `MessageMultiset`.
   Comparing networks with `PartialOrd` now requires messages to implement `Ord`.
+- Fixed `Network::iter_all`, which could loop indefinitely on ordered networks
+  or return extra copies of messages on unordered nonduplicating networks.
 
 ### Liveness and reachability
 
