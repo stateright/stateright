@@ -274,8 +274,6 @@ impl BfsRun {
                 if next_state.is_none() {
                     continue;
                 }
-                let mut next_action_path = action_path.clone();
-                next_action_path.push(action_idx);
                 let next_state = next_state.unwrap();
                 state_count.fetch_add(1, Ordering::Relaxed);
 
@@ -288,6 +286,8 @@ impl BfsRun {
                     Entry::Occupied(_) => continue,
                 }
 
+                let mut next_action_path = action_path.clone();
+                next_action_path.push(action_idx);
                 // Otherwise further checking is applicable.
                 pending.push_front((
                     next_state,
